@@ -967,14 +967,21 @@ try {
             $Msys2Arguments += '-WhatIf'
         }
         
-        & $Msys2SetupScript @Msys2Arguments
+        # Capture output from msys2_setup.ps1 to help diagnose issues
+        $Msys2Log = Join-Path $ScriptsPath 'msys2_setup_from_main.log'
+        $Process = Start-Process -FilePath 'pwsh' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$Msys2SetupScript`" @Msys2Arguments" -Wait -PassThru -RedirectStandardOutput $Msys2Log -RedirectStandardError $Msys2Log -NoNewWindow
         
-        if ($LASTEXITCODE -ne 0) {
-            Write-SetupLog -Msg "MSYS2 setup script failed with exit code $LASTEXITCODE" -Type 'ERROR'
+        if ($Process.ExitCode -ne 0) {
+            Write-SetupLog -Msg "MSYS2 setup script failed with exit code $($Process.ExitCode)" -Type 'ERROR'
+            if (Test-Path $Msys2Log) {
+                $ErrorContent = Get-Content $Msys2Log -Tail 20
+                Write-SetupLog -Msg "MSYS2 setup last 20 lines of output: $($ErrorContent -join "; ")" -Type 'ERROR'
+            }
             throw 'MSYS2 setup failed'
         }
         
         Write-SetupLog -Msg 'MSYS2 setup completed successfully' -Type 'SUCCESS'
+        Remove-Item $Msys2Log -Force -ErrorAction SilentlyContinue
     }
 
     Invoke-Step -Name 'dotfiles-vimrc' -ScriptBlock {
