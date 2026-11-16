@@ -116,6 +116,17 @@ try {
     if ($removedLocks -gt 0) {
         Write-SetupLog -Msg "Removed $removedLocks stale pacman lock file(s)" -Type 'INFO'
     }
+    
+    # First update ca-certificates to fix SSL certificate issues
+    Write-SetupLog -Msg 'Updating ca-certificates to fix SSL issues...'
+    $CertArgs = '-S --needed --noconfirm --disable-download-timeout ca-certificates'
+    $CertProcess = Start-Process -FilePath $PacmanPath -ArgumentList $CertArgs -Wait -PassThru -NoNewWindow
+    if ($CertProcess.ExitCode -eq 0) {
+        Write-SetupLog -Msg 'ca-certificates updated successfully' -Type 'SUCCESS'
+    } else {
+        Write-SetupLog -Msg "ca-certificates update failed with exit code $($CertProcess.ExitCode), trying full update anyway" -Type 'WARN'
+    }
+    
     Write-SetupLog -Msg 'Updating package database...'
     $UpdateArgs = '-Syu --noconfirm --disable-download-timeout'
     $UpdateProcess = Start-Process -FilePath $PacmanPath -ArgumentList $UpdateArgs -Wait -PassThru -NoNewWindow

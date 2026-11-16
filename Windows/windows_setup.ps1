@@ -1273,6 +1273,8 @@ try {
             
             # Broadcast theme change to apply dark mode immediately
             $Null = Start-Process -FilePath 'rundll32.exe' -ArgumentList 'user32.dll,UpdatePerUserSystemParameters' -WindowStyle Hidden -Wait
+            # Also broadcast WM_SETTINGCHANGE to ensure all windows update
+            $Null = Start-Process -FilePath 'rundll32.exe' -ArgumentList 'user32.dll,SendMessageTimeoutA 0xFFFF 0x001A 0 0 SMTO_ABORTIFHUNG 5000' -WindowStyle Hidden -Wait
 
             $P = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
             if (-not (Test-Path $P)) {
