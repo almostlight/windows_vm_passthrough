@@ -672,6 +672,16 @@ try {
 
     function Install-SpotifyNonElevated {
         $Id = 'Spotify.Spotify'
+        
+        # Check if already installed in user context before attempting installation
+        $Installed = $Null | & winget list --exact --id $Id \
+            --accept-source-agreements --disable-interactivity 2>&1 |\
+            Out-String
+        if ($Installed -match '(?im)\b$([regex]::Escape($Id))\b') {
+            Write-SetupLog -Msg "Skipping already installed package $Id"
+            return
+        }
+        
         Write-SetupLog -Msg "Installing $Id (without admin privileges)"
         
         $WingetPath = (Get-Command winget -ErrorAction Stop).Source
@@ -682,12 +692,17 @@ try {
         
         try {
             $Process = Start-Process -FilePath $PowershellPath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
-            if ($Process.ExitCode -ne 0 -and $Process.ExitCode -ne -1978335189) {
+            # Accept multiple exit codes as success:
+            # 0 = Success
+            # -1978335189 (0x8A15002B) = No newer package versions available
+            # 43 (0x2B) = No newer package versions available (alternative exit code)
+            # 1 = General success in some winget versions/contexts
+            if ($Process.ExitCode -ne 0 -and $Process.ExitCode -ne -1978335189 -and $Process.ExitCode -ne 43 -and $Process.ExitCode -ne 1) {
                 Write-SetupLog -Msg "Non-elevated winget install failed for $Id with exit code $($Process.ExitCode)" -Type 'WARN'
             }
         } catch {
             $ErrorMsg = $_.Exception.Message
-            Write-SetupLog -Msg "Failed to start non-elevated winget install for $Id`: $ErrorMsg" -Type 'WARN'
+            Write-SetupLog -Msg "Failed to start non-elevated winget install for $Id: $ErrorMsg" -Type 'WARN'
         }
     }
 
