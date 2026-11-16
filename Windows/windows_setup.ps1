@@ -1270,6 +1270,9 @@ try {
             Safe-Set-ItemProperty -Path $P -Name 'AppsUseLightTheme' -Value 0
             Safe-Set-ItemProperty -Path $P -Name 'SystemUsesLightTheme' -Value 0
             Safe-Set-ItemProperty -Path $P -Name 'EnableTransparency' -Value 0 -Type DWord
+            
+            # Broadcast theme change to apply dark mode immediately
+            $Null = Start-Process -FilePath 'rundll32.exe' -ArgumentList 'user32.dll,UpdatePerUserSystemParameters' -WindowStyle Hidden -Wait
 
             $P = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
             if (-not (Test-Path $P)) {
