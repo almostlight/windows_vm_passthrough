@@ -1423,5 +1423,9 @@ if (Test-Path $WorkPath) {
 
 if (-not $WhatIf) {
     Write-Host "Setup log: $LogPath"
+    # Open the log file automatically
+    if (Test-Path $LogPath) {
+        Start-Process notepad.exe -ArgumentList $LogPath
+    }
     exit $(if ($HadErrors) { 1 } else { 0 })
 }
