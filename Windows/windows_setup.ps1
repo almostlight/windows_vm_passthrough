@@ -1267,8 +1267,8 @@ try {
             if (-not (Test-Path $P)) {
                 New-Item $P -ErrorAction SilentlyContinue | Out-Null
             }
-            Safe-Set-ItemProperty -Path $P -Name 'AppsUseLightTheme' -Value 0
-            Safe-Set-ItemProperty -Path $P -Name 'SystemUsesLightTheme' -Value 0
+            Safe-Set-ItemProperty -Path $P -Name 'AppsUseLightTheme' -Value 0 -Type DWord
+            Safe-Set-ItemProperty -Path $P -Name 'SystemUseLightTheme' -Value 0 -Type DWord
             Safe-Set-ItemProperty -Path $P -Name 'EnableTransparency' -Value 0 -Type DWord
             
             # Broadcast theme change to apply dark mode immediately
