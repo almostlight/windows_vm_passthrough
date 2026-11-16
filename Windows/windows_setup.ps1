@@ -670,17 +670,38 @@ try {
         }
     }
 
+    function Get-UserInstalledPackageIds {
+        # Run winget list in user context to get all installed packages (including user-installed ones like Spotify)
+        # This is necessary because admin context doesn't see user-installed packages
+        $InstalledPackageIds = @{}
+        $WingetPath = (Get-Command winget -ErrorAction Stop).Source
+        $PowershellPath = Join-Path $Env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        
+        $Command = $WingetPath + ' list --accept-source-agreements --disable-interactivity'
+        $Base64Command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
+        $Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $Base64Command
+        
+        try {
+            $TempOutput = Join-Path $Env:TEMP "winget-list-user-$PID.txt"
+            $Process = Start-Process -FilePath $PowershellPath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $TempOutput
+            if ($Process.ExitCode -eq 0 -and (Test-Path $TempOutput)) {
+                $Output = Get-Content $TempOutput -Raw
+                $Output -split '\r?\n' | ForEach-Object {
+                    if ($_ -match '\b([^\s]+)\s') {
+                        $InstalledPackageIds[$Matches[1]] = $True
+                    }
+                }
+            }
+            Remove-Item $TempOutput -Force -ErrorAction SilentlyContinue
+        } catch {
+            Write-SetupLog -Msg ("Failed to get user installed packages: {0}" -f $_.Exception.Message) -Type 'WARN'
+        }
+        
+        return $InstalledPackageIds
+    }
+
     function Install-SpotifyNonElevated {
         $Id = 'Spotify.Spotify'
-        
-        # Check if already installed in user context before attempting installation
-        $Installed = $Null | & winget list --exact --id $Id `
-            --accept-source-agreements --disable-interactivity 2>&1 |
-            Out-String
-        if ($Installed -match '(?im)\b$([regex]::Escape($Id))\b') {
-            Write-SetupLog -Msg "Skipping already installed package $Id"
-            return
-        }
         
         Write-SetupLog -Msg "Installing $Id (without admin privileges)"
         
@@ -889,17 +910,24 @@ try {
                 $StrictlyNecessaryPackages
             }
 
-            # Get list of all installed packages once to speed up checking
+            # Get list of all installed packages once in user context to speed up checking
+            # This catches both system-wide and user-installed packages (like Spotify)
+            # We run this in user context because admin context doesn't see user-installed packages
             $InstalledPackageIds = @{}
             try {
-                $AllInstalled = winget list --accept-source-agreements --disable-interactivity 2>$Null
-                $AllInstalled -split '\r?\n' | ForEach-Object {
-                    if ($_ -match '\b([^\s]+)\s') {
-                        $InstalledPackageIds[$Matches[1]] = $True
+                $InstalledPackageIds = Get-UserInstalledPackageIds
+                if ($InstalledPackageIds.Count -eq 0) {
+                    # Fallback to admin context if user context returned nothing
+                    Write-SetupLog -Msg "User context winget list returned no packages, falling back to admin context" -Type 'WARN'
+                    $AllInstalled = winget list --accept-source-agreements --disable-interactivity 2>$Null
+                    $AllInstalled -split '\r?\n' | ForEach-Object {
+                        if ($_ -match '\b([^\s]+)\s') {
+                            $InstalledPackageIds[$Matches[1]] = $True
+                        }
                     }
                 }
             } catch {
-                Write-SetupLog -Msg "Could not get list of installed packages: $($_.Exception.Message)" -Type 'WARN'
+                Write-SetupLog -Msg ("Could not get list of installed packages: {0}" -f $_.Exception.Message) -Type 'WARN'
             }
 
             foreach ($PackageId in $PackagesToInstall) {
