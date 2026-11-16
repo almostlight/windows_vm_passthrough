@@ -125,21 +125,21 @@ try {
     $CaBundleMsys2TrustPath = Join-Path $Msys2Path 'etc\pki\tls\certs\ca-bundle.crt'
     
     Write-SetupLog -Msg 'Checking SSL certificates...'
-    $SslCertsOk = $True
+    $SslCertsUpdated = $False
     if (Test-Path $CaBundleMsys2Path) {
         $CertFile = Get-Item $CaBundleMsys2Path
         # Check if file is older than 30 days (certificates expire every ~90 days)
         $Age = (Get-Date) - $CertFile.LastWriteTime
         if ($Age.TotalDays -gt 30) {
             Write-SetupLog -Msg "SSL certificate bundle is outdated (age: $($Age.TotalDays) days), updating..." -Type 'WARN'
-            $SslCertsOk = $False
+            $SslCertsUpdated = $True
         }
     } else {
         Write-SetupLog -Msg "SSL certificate bundle not found, downloading..." -Type 'WARN'
-        $SslCertsOk = $False
+        $SslCertsUpdated = $True
     }
     
-    if (-not $SslCertsOk) {
+    if ($SslCertsUpdated) {
         try {
             $TempFile = Join-Path $Env:TEMP 'cacert.pem'
             Write-SetupLog -Msg "Downloading SSL certificates from $CaBundleUrl..."
@@ -185,21 +185,28 @@ try {
         }
     }
     
-    # Now try pacman update with --trust-all as fallback
+    # Try to update package database
+    # Note: pacman doesn't have --trust-all flag. We use -Syy to force refresh even with errors
     Write-SetupLog -Msg 'Updating package database...'
-    $UpdateArgs = '-Syu --noconfirm --disable-download-timeout'
+    $UpdateArgs = '-Syy --noconfirm --disable-download-timeout'
     $UpdateProcess = Start-Process -FilePath $PacmanPath -ArgumentList $UpdateArgs -Wait -PassThru -NoNewWindow
-    if ($UpdateProcess.ExitCode -ne 0) {
-        Write-SetupLog -Msg "pacman update failed with exit code $($UpdateProcess.ExitCode), trying with --trust-all..." -Type 'WARN'
-        $UpdateArgs = '-Syu --noconfirm --disable-download-timeout --trust-all'
-        $UpdateProcess = Start-Process -FilePath $PacmanPath -ArgumentList $UpdateArgs -Wait -PassThru -NoNewWindow
-        if ($UpdateProcess.ExitCode -ne 0) {
-            Write-SetupLog -Msg "pacman update with --trust-all also failed with exit code $($UpdateProcess.ExitCode)" -Type 'WARN'
-        }
+    
+    # Check if databases were synchronized successfully
+    $DbSyncSuccess = ($UpdateProcess.ExitCode -eq 0)
+    
+    if (-not $DbSyncSuccess) {
+        Write-SetupLog -Msg "pacman database sync failed with exit code $($UpdateProcess.ExitCode) (SSL issues likely), will try to install packages anyway" -Type 'WARN'
     }
 
     Write-SetupLog -Msg 'Installing gcc, g++, gdb, make via pacman...'
     $PacmanArgs = '-S --needed --noconfirm --disable-download-timeout mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb mingw-w64-ucrt-x86_64-make'
+    
+    # If database sync failed, try with -S (install only) without -y (refresh) to avoid SSL issues
+    if (-not $DbSyncSuccess) {
+        Write-SetupLog -Msg 'Skipping database refresh due to SSL issues, trying install with existing database...' -Type 'WARN'
+        $PacmanArgs = '-S --needed --noconfirm --disable-download-timeout mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb mingw-w64-ucrt-x86_64-make'
+    }
+    
     $Process = Start-Process -FilePath $PacmanPath -ArgumentList $PacmanArgs -Wait -PassThru -NoNewWindow
     if ($Process.ExitCode -ne 0) {
         Write-SetupLog -Msg "pacman installation failed with exit code $($Process.ExitCode)" -Type 'WARN'
