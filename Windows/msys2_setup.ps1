@@ -197,28 +197,57 @@ try {
     }
 
     # Try to install packages if not already installed
-    Write-SetupLog -Msg 'Ensuring gcc, g++, gdb, make are installed via pacman...'
-    $PacmanArgs = '-S --needed --noconfirm --disable-download-timeout mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb mingw-w64-ucrt-x86_64-make'
+    # Use the toolchain meta-package which handles all dependencies
+    Write-SetupLog -Msg 'Ensuring mingw-w64-ucrt-x86_64-toolchain is installed via pacman...'
+    
+    # First try with --asdeps to install as dependencies (avoids version conflicts)
+    $PacmanArgs = '-S --needed --asdeps --noconfirm --disable-download-timeout mingw-w64-ucrt-x86_64-toolchain'
     $Process = Start-Process -FilePath $PacmanPath -ArgumentList $PacmanArgs -Wait -PassThru -NoNewWindow
+    
     if ($Process.ExitCode -ne 0) {
-        # If installation fails, it might be because packages are already installed
-        Write-SetupLog -Msg "pacman install returned exit code $($Process.ExitCode), but packages may already be installed" -Type 'WARN'
+        # If that fails, try without --asdeps
+        Write-SetupLog -Msg "Toolchain install with --asdeps failed, trying with individual packages..." -Type 'WARN'
+        $PacmanArgs = '-S --needed --noconfirm --disable-download-timeout mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb make'
+        $Process = Start-Process -FilePath $PacmanPath -ArgumentList $PacmanArgs -Wait -PassThru -NoNewWindow
+        
+        if ($Process.ExitCode -ne 0) {
+            # Last resort: try with --overwrite flag to force version upgrades
+            Write-SetupLog -Msg "Individual package install failed, trying with version overrides..." -Type 'WARN'
+            $PacmanArgs = '-S --needed --noconfirm --disable-download-timeout --overwrite='*' mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb make'
+            $Process = Start-Process -FilePath $PacmanPath -ArgumentList $PacmanArgs -Wait -PassThru -NoNewWindow
+        }
+    }
+    
+    if ($Process.ExitCode -ne 0) {
+        Write-SetupLog -Msg "pacman install returned exit code $($Process.ExitCode), checking if packages are already installed" -Type 'WARN'
     } else {
-        Write-SetupLog -Msg 'MSYS2 toolchain installed/verified successfully' -Type 'SUCCESS'
+        Write-SetupLog -Msg 'MSYS2 toolchain installed successfully' -Type 'SUCCESS'
     }
 
-    Write-SetupLog -Msg 'Verifying gcc, g++, gdb installations...'
+    Write-SetupLog -Msg 'Verifying gcc, g++, gdb, make installations...'
     $UcrtBinPath = Join-Path $Msys2Path 'ucrt64\bin'
-    $Tools = @('gcc.exe', 'g++.exe', 'gdb.exe', 'make.exe')
+    $UsrBinPath = Join-Path $Msys2Path 'usr\bin'
+    $Tools = @(
+        @{ Name = 'gcc.exe'; Paths = @($UcrtBinPath) },
+        @{ Name = 'g++.exe'; Paths = @($UcrtBinPath) },
+        @{ Name = 'gdb.exe'; Paths = @($UcrtBinPath) },
+        @{ Name = 'make.exe'; Paths = @($UsrBinPath, $UcrtBinPath) }
+    )
     $MissingTools = @()
 
     foreach ($Tool in $Tools) {
-        $ToolPath = Join-Path $UcrtBinPath $Tool
-        if (-not (Test-Path $ToolPath)) {
-            $MissingTools += $Tool
-            Write-SetupLog -Msg "MISSING: $ToolPath not found" -Type 'WARN'
-        } else {
-            Write-SetupLog -Msg "FOUND: $ToolPath" -Type 'SUCCESS'
+        $Found = $False
+        foreach ($Path in $Tool.Paths) {
+            $ToolPath = Join-Path $Path $Tool.Name
+            if (Test-Path $ToolPath) {
+                Write-SetupLog -Msg "FOUND: $ToolPath" -Type 'SUCCESS'
+                $Found = $True
+                break
+            }
+        }
+        if (-not $Found) {
+            $MissingTools += $Tool.Name
+            Write-SetupLog -Msg "MISSING: $($Tool.Name) not found in any expected location" -Type 'WARN'
         }
     }
 
