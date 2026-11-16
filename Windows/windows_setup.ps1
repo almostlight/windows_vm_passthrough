@@ -670,20 +670,34 @@ try {
         }
     }
 
+    function Install-SpotifyNonElevated {
+        $Id = 'Spotify.Spotify'
+        Write-SetupLog -Msg "Installing $Id (without admin privileges)"
+        
+        $WingetPath = (Get-Command winget -ErrorAction Stop).Source
+        $PowershellPath = Join-Path $Env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $Command = $WingetPath + ' install -e --id ' + $Id + ' --silent --accept-package-agreements --accept-source-agreements'
+        $Base64Command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
+        $Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $Base64Command
+        
+        try {
+            $Process = Start-Process -FilePath $PowershellPath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
+            if ($Process.ExitCode -ne 0 -and $Process.ExitCode -ne -1978335189) {
+                Write-SetupLog -Msg "Non-elevated winget install failed for $Id with exit code $($Process.ExitCode)" -Type 'WARN'
+            }
+        } catch {
+            $ErrorMsg = $_.Exception.Message
+            Write-SetupLog -Msg "Failed to start non-elevated winget install for $Id`: $ErrorMsg" -Type 'WARN'
+        }
+    }
+
     function Install-SetupPackage {
         [CmdletBinding()]
         param (
             [Parameter(Mandatory)]
             [string]$Id
         )
-        $Installed = $Null | & winget list --exact --id $Id `
-            --accept-source-agreements --disable-interactivity 2>&1 |`
-            Out-String
-        if ($Installed -match '(?im)\b$([regex]::Escape($Id))\b') {
-            Write-SetupLog -Msg "Skipping already installed package $Id"
-            return
-        }
-
+        # Check already done in caller using pre-fetched installed packages list
         Write-SetupLog -Msg "Installing $Id"
         
         # Retry logic for winget installations
@@ -860,8 +874,29 @@ try {
                 $StrictlyNecessaryPackages
             }
 
+            # Get list of all installed packages once to speed up checking
+            $InstalledPackageIds = @{}
+            try {
+                $AllInstalled = winget list --accept-source-agreements --disable-interactivity 2>$Null
+                $AllInstalled -split '\r?\n' | ForEach-Object {
+                    if ($_ -match '\b([^\s]+)\s') {
+                        $InstalledPackageIds[$Matches[1]] = $True
+                    }
+                }
+            } catch {
+                Write-SetupLog -Msg "Could not get list of installed packages: $($_.Exception.Message)" -Type 'WARN'
+            }
+
             foreach ($PackageId in $PackagesToInstall) {
-                Install-SetupPackage -Id $PackageId
+                if ($InstalledPackageIds.ContainsKey($PackageId)) {
+                    Write-SetupLog -Msg "Skipping already installed package $PackageId"
+                    continue
+                }
+                if ($PackageId -eq 'Spotify.Spotify') {
+                    Install-SpotifyNonElevated
+                } else {
+                    Install-SetupPackage -Id $PackageId
+                }
             }
         } finally {
             # Clean up the temporary package list file
