@@ -647,7 +647,7 @@ try {
         $WingetPath = (Get-Command winget -ErrorAction Stop).Source
         $StartInfo = New-Object System.Diagnostics.ProcessStartInfo
         $StartInfo.FileName = $WingetPath
-        $StartInfo.Arguments = "install -e --id `"$Id`" --silent --accept-package-agreements --accept-source-agreements"
+        $StartInfo.Arguments = 'install -e --id ' + $Id + ' --silent --accept-package-agreements --accept-source-agreements'
         $StartInfo.UseShellExecute = $False
         $StartInfo.RedirectStandardInput = $True
 
@@ -667,6 +667,35 @@ try {
         } finally {
             $Process.StandardInput.Close()
             $Process.Dispose()
+        }
+    }
+
+    function Install-SpotifyNonElevated {
+        $Id = 'Spotify.Spotify'
+        $Installed = $Null | & winget list --exact --id $Id `
+            --accept-source-agreements --disable-interactivity 2>&1 |`
+            Out-String
+        if ($Installed -match '(?im)\\b$([regex]::Escape($Id))\\b') {
+            Write-SetupLog -Msg "Skipping already installed package $Id"
+            return
+        }
+
+        Write-SetupLog -Msg "Installing $Id (without admin privileges)"
+        
+        $WingetPath = (Get-Command winget -ErrorAction Stop).Source
+        $PowershellPath = Join-Path $Env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $Command = $WingetPath + ' install -e --id ' + $Id + ' --silent --accept-package-agreements --accept-source-agreements'
+        $Base64Command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
+        $Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $Base64Command
+        
+        try {
+            $Process = Start-Process -FilePath $PowershellPath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
+            if ($Process.ExitCode -ne 0 -and $Process.ExitCode -ne -1978335189) {
+                Write-SetupLog -Msg "Non-elevated winget install failed for $Id with exit code $($Process.ExitCode)" -Type 'WARN'
+            }
+        } catch {
+            $ErrorMsg = $_.Exception.Message
+            Write-SetupLog -Msg "Failed to start non-elevated winget install for $Id`: $ErrorMsg" -Type 'WARN'
         }
     }
 
@@ -861,7 +890,11 @@ try {
             }
 
             foreach ($PackageId in $PackagesToInstall) {
-                Install-SetupPackage -Id $PackageId
+                if ($PackageId -eq 'Spotify.Spotify') {
+                    Install-SpotifyNonElevated
+                } else {
+                    Install-SetupPackage -Id $PackageId
+                }
             }
         } finally {
             # Clean up the temporary package list file
