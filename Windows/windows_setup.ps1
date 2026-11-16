@@ -324,8 +324,6 @@ try {
                 return ($Advanced.SearchboxTaskbarMode -eq 0) -and`
                     ($Advanced.TaskbarSearchMode -eq 0) -and`
                     ($Advanced.ShowTaskViewButton -eq 0) -and`
-                    ($Advanced.TaskbarDa -eq 0) -and`
-                    ($Advanced.TaskbarMn -eq 0) -and`
                     ($Advanced.ShowCopilotButton -eq 0)
             } catch {
                 return $False
@@ -337,7 +335,8 @@ try {
                 $Polish = Get-WinUserLanguageList |`
                     Where-Object LanguageTag -eq 'pl-PL' |`
                     Select-Object -First 1
-                return ($Null -ne $Polish) -and ($Polish.InputMethodTips -contains '0415:00000415')
+                if ($Polish -eq $Null) { return $False }
+                return $Polish.InputMethodTips -contains '0415:00000415'
             } catch {
                 return $False
             }
@@ -1286,8 +1285,6 @@ try {
                 SearchboxTaskbarMode = 0
                 TaskbarSearchMode = 0
                 ShowTaskViewButton = 0
-                TaskbarDa = 0
-                TaskbarMn = 0
                 ShowCopilotButton = 0
             }.GetEnumerator() | ForEach-Object {
                 Safe-Set-ItemProperty -Path $P -Name $_.Key -Value $_.Value -Type DWord
