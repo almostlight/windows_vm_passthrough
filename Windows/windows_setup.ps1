@@ -674,8 +674,8 @@ try {
         $Id = 'Spotify.Spotify'
         
         # Check if already installed in user context before attempting installation
-        $Installed = $Null | & winget list --exact --id $Id \
-            --accept-source-agreements --disable-interactivity 2>&1 |\
+        $Installed = $Null | & winget list --exact --id $Id `
+            --accept-source-agreements --disable-interactivity 2>&1 |
             Out-String
         if ($Installed -match '(?im)\b$([regex]::Escape($Id))\b') {
             Write-SetupLog -Msg "Skipping already installed package $Id"
@@ -702,7 +702,7 @@ try {
             }
         } catch {
             $ErrorMsg = $_.Exception.Message
-            Write-SetupLog -Msg "Failed to start non-elevated winget install for $Id: $ErrorMsg" -Type 'WARN'
+            Write-SetupLog -Msg ("Failed to start non-elevated winget install for {0}: {1}" -f $Id, $ErrorMsg) -Type 'WARN'
         }
     }
 
