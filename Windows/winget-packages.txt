@@ -4,7 +4,7 @@
 7zip.7zip
 AutoHotkey.AutoHotkey
 Bambulab.Bambustudio
-ArduinoSA.IDE.stable
+# ArduinoSA.IDE.stable
 Arm.GnuArmEmbeddedToolchain
 # Autodesk.Fusion
 Klocman.BulkCrapUninstaller
