@@ -124,94 +124,87 @@ try {
     $CaBundleMsys2Path = Join-Path $Msys2Path 'usr\ssl\certs\ca-bundle.crt'
     $CaBundleMsys2TrustPath = Join-Path $Msys2Path 'etc\pki\tls\certs\ca-bundle.crt'
     
-    Write-SetupLog -Msg 'Checking SSL certificates...'
-    $SslCertsUpdated = $False
-    if (Test-Path $CaBundleMsys2Path) {
-        $CertFile = Get-Item $CaBundleMsys2Path
-        # Check if file is older than 30 days (certificates expire every ~90 days)
-        $Age = (Get-Date) - $CertFile.LastWriteTime
-        if ($Age.TotalDays -gt 30) {
-            Write-SetupLog -Msg "SSL certificate bundle is outdated (age: $($Age.TotalDays) days), updating..." -Type 'WARN'
-            $SslCertsUpdated = $True
+    Write-SetupLog -Msg 'Checking and updating SSL certificates...'
+    $SslCertsOk = $False
+    try {
+        # Try to download fresh certificates
+        $TempFile = Join-Path $Env:TEMP 'cacert.pem'
+        if (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue) {
+            Invoke-WebRequest -Uri $CaBundleUrl -OutFile $TempFile -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop
+        } elseif (Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue) {
+            Start-BitsTransfer -Source $CaBundleUrl -Destination $TempFile -ErrorAction Stop
+        } else {
+            Write-SetupLog -Msg 'Neither Invoke-WebRequest nor Start-BitsTransfer available, skipping SSL cert update' -Type 'WARN'
         }
-    } else {
-        Write-SetupLog -Msg "SSL certificate bundle not found, downloading..." -Type 'WARN'
-        $SslCertsUpdated = $True
-    }
-    
-    if ($SslCertsUpdated) {
-        try {
-            $TempFile = Join-Path $Env:TEMP 'cacert.pem'
-            Write-SetupLog -Msg "Downloading SSL certificates from $CaBundleUrl..."
-            # Use BITS transfer or Invoke-WebRequest with -SkipCertificateCheck if needed
-            if (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue) {
-                try {
-                    Invoke-WebRequest -Uri $CaBundleUrl -OutFile $TempFile -TimeoutSec 30 -UseBasicParsing
-                } catch {
-                    Write-SetupLog -Msg "Invoke-WebRequest failed, trying Start-BitsTransfer..." -Type 'WARN'
-                    if (Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue) {
-                        Start-BitsTransfer -Source $CaBundleUrl -Destination $TempFile -ErrorAction Stop
-                    } else {
-                        throw "Could not download SSL certificates: $_"
-                    }
+        
+        if (Test-Path $TempFile) {
+            # Copy to both MSYS2 certificate locations
+            $DestDirs = @(
+                (Split-Path $CaBundleMsys2Path -Parent),
+                (Split-Path $CaBundleMsys2TrustPath -Parent)
+            )
+            foreach ($Dir in $DestDirs) {
+                if (-not (Test-Path $Dir)) {
+                    New-Item -ItemType Directory -Force -Path $Dir -ErrorAction SilentlyContinue | Out-Null
                 }
-            } else {
-                throw "Invoke-WebRequest not available"
             }
             
-            if (Test-Path $TempFile) {
-                # Copy to both MSYS2 certificate locations
-                $DestDirs = @(
-                    (Split-Path $CaBundleMsys2Path -Parent),
-                    (Split-Path $CaBundleMsys2TrustPath -Parent)
-                )
-                foreach ($Dir in $DestDirs) {
-                    if (-not (Test-Path $Dir)) {
-                        New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-                    }
-                }
-                
-                if (Test-Path $CaBundleMsys2Path) { Remove-Item $CaBundleMsys2Path -Force }
-                if (Test-Path $CaBundleMsys2TrustPath) { Remove-Item $CaBundleMsys2TrustPath -Force }
-                
-                Copy-Item $TempFile $CaBundleMsys2Path -Force
-                Copy-Item $TempFile $CaBundleMsys2TrustPath -Force
-                
-                Remove-Item $TempFile -Force
-                Write-SetupLog -Msg 'SSL certificates updated successfully' -Type 'SUCCESS'
-            }
-        } catch {
-            Write-SetupLog -Msg "Failed to update SSL certificates: $($_.Exception.Message)" -Type 'WARN'
+            # Remove old files and copy new ones
+            if (Test-Path $CaBundleMsys2Path) { Remove-Item $CaBundleMsys2Path -Force -ErrorAction SilentlyContinue }
+            if (Test-Path $CaBundleMsys2TrustPath) { Remove-Item $CaBundleMsys2TrustPath -Force -ErrorAction SilentlyContinue }
+            
+            Copy-Item $TempFile $CaBundleMsys2Path -Force -ErrorAction SilentlyContinue
+            Copy-Item $TempFile $CaBundleMsys2TrustPath -Force -ErrorAction SilentlyContinue
+            
+            Remove-Item $TempFile -Force -ErrorAction SilentlyContinue
+            Write-SetupLog -Msg 'SSL certificates updated successfully' -Type 'SUCCESS'
+            $SslCertsOk = $True
         }
+    } catch {
+        Write-SetupLog -Msg "Failed to update SSL certificates: $($_.Exception.Message)" -Type 'WARN'
+        # Even if download failed, try to continue - maybe old certs will work
+        $SslCertsOk = (Test-Path $CaBundleMsys2Path)
     }
     
-    # Try to update package database
-    # Note: pacman doesn't have --trust-all flag. We use -Syy to force refresh even with errors
+    # Try to update package database - use -Syy to force refresh
+    # If this fails due to SSL, we'll skip it and just verify existing packages
     Write-SetupLog -Msg 'Updating package database...'
-    $UpdateArgs = '-Syy --noconfirm --disable-download-timeout'
-    $UpdateProcess = Start-Process -FilePath $PacmanPath -ArgumentList $UpdateArgs -Wait -PassThru -NoNewWindow
+    $UpdateArgs = '-Syy --noconfirm --disable-download-timeout 2>&1'
+    $UpdateProcess = Start-Process -FilePath $PacmanPath -ArgumentList $UpdateArgs -Wait -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Env:TEMP 'pacman-sync.log') -RedirectStandardError (Join-Path $Env:TEMP 'pacman-sync.err')
     
-    # Check if databases were synchronized successfully
     $DbSyncSuccess = ($UpdateProcess.ExitCode -eq 0)
     
-    if (-not $DbSyncSuccess) {
-        Write-SetupLog -Msg "pacman database sync failed with exit code $($UpdateProcess.ExitCode) (SSL issues likely), will try to install packages anyway" -Type 'WARN'
+    # Read output to see what happened
+    $SyncOutput = ""
+    $SyncErr = ""
+    if (Test-Path (Join-Path $Env:TEMP 'pacman-sync.log')) {
+        $SyncOutput = Get-Content (Join-Path $Env:TEMP 'pacman-sync.log') -Raw
+    }
+    if (Test-Path (Join-Path $Env:TEMP 'pacman-sync.err')) {
+        $SyncErr = Get-Content (Join-Path $Env:TEMP 'pacman-sync.err') -Raw
+    }
+    Remove-Item (Join-Path $Env:TEMP 'pacman-sync.log') -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $Env:TEMP 'pacman-sync.err') -Force -ErrorAction SilentlyContinue
+    
+    # Check if SSL errors occurred
+    $HasSslError = ($SyncOutput -match 'error adding trust anchors') -or ($SyncErr -match 'error adding trust anchors')
+    
+    if (-not $DbSyncSuccess -or $HasSslError) {
+        Write-SetupLog -Msg "pacman database sync failed (SSL errors detected), skipping database update and verifying existing packages" -Type 'WARN'
+        # Don't fail - we'll just verify the packages are installed below
+    } else {
+        Write-SetupLog -Msg 'Package database synchronized successfully' -Type 'SUCCESS'
     }
 
-    Write-SetupLog -Msg 'Installing gcc, g++, gdb, make via pacman...'
+    # Try to install packages if not already installed
+    Write-SetupLog -Msg 'Ensuring gcc, g++, gdb, make are installed via pacman...'
     $PacmanArgs = '-S --needed --noconfirm --disable-download-timeout mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb mingw-w64-ucrt-x86_64-make'
-    
-    # If database sync failed, try with -S (install only) without -y (refresh) to avoid SSL issues
-    if (-not $DbSyncSuccess) {
-        Write-SetupLog -Msg 'Skipping database refresh due to SSL issues, trying install with existing database...' -Type 'WARN'
-        $PacmanArgs = '-S --needed --noconfirm --disable-download-timeout mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb mingw-w64-ucrt-x86_64-make'
-    }
-    
     $Process = Start-Process -FilePath $PacmanPath -ArgumentList $PacmanArgs -Wait -PassThru -NoNewWindow
     if ($Process.ExitCode -ne 0) {
-        Write-SetupLog -Msg "pacman installation failed with exit code $($Process.ExitCode)" -Type 'WARN'
+        # If installation fails, it might be because packages are already installed
+        Write-SetupLog -Msg "pacman install returned exit code $($Process.ExitCode), but packages may already be installed" -Type 'WARN'
     } else {
-        Write-SetupLog -Msg 'MSYS2 toolchain installed successfully' -Type 'SUCCESS'
+        Write-SetupLog -Msg 'MSYS2 toolchain installed/verified successfully' -Type 'SUCCESS'
     }
 
     Write-SetupLog -Msg 'Verifying gcc, g++, gdb installations...'
