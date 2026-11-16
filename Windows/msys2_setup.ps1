@@ -117,21 +117,85 @@ try {
         Write-SetupLog -Msg "Removed $removedLocks stale pacman lock file(s)" -Type 'INFO'
     }
     
-    # First update ca-certificates to fix SSL certificate issues
-    Write-SetupLog -Msg 'Updating ca-certificates to fix SSL issues...'
-    $CertArgs = '-S --needed --noconfirm --disable-download-timeout ca-certificates'
-    $CertProcess = Start-Process -FilePath $PacmanPath -ArgumentList $CertArgs -Wait -PassThru -NoNewWindow
-    if ($CertProcess.ExitCode -eq 0) {
-        Write-SetupLog -Msg 'ca-certificates updated successfully' -Type 'SUCCESS'
+    # Fix SSL certificate issues by downloading ca-bundle.crt directly
+    # MSYS2's pacman may fail due to expired SSL certificates (chicken-and-egg problem)
+    # We download the certificates using PowerShell (which uses system cert store) and manually install
+    $CaBundleUrl = 'https://curl.se/ca/cacert.pem'
+    $CaBundleMsys2Path = Join-Path $Msys2Path 'usr\ssl\certs\ca-bundle.crt'
+    $CaBundleMsys2TrustPath = Join-Path $Msys2Path 'etc\pki\tls\certs\ca-bundle.crt'
+    
+    Write-SetupLog -Msg 'Checking SSL certificates...'
+    $SslCertsOk = $True
+    if (Test-Path $CaBundleMsys2Path) {
+        $CertFile = Get-Item $CaBundleMsys2Path
+        # Check if file is older than 30 days (certificates expire every ~90 days)
+        $Age = (Get-Date) - $CertFile.LastWriteTime
+        if ($Age.TotalDays -gt 30) {
+            Write-SetupLog -Msg "SSL certificate bundle is outdated (age: $($Age.TotalDays) days), updating..." -Type 'WARN'
+            $SslCertsOk = $False
+        }
     } else {
-        Write-SetupLog -Msg "ca-certificates update failed with exit code $($CertProcess.ExitCode), trying full update anyway" -Type 'WARN'
+        Write-SetupLog -Msg "SSL certificate bundle not found, downloading..." -Type 'WARN'
+        $SslCertsOk = $False
     }
     
+    if (-not $SslCertsOk) {
+        try {
+            $TempFile = Join-Path $Env:TEMP 'cacert.pem'
+            Write-SetupLog -Msg "Downloading SSL certificates from $CaBundleUrl..."
+            # Use BITS transfer or Invoke-WebRequest with -SkipCertificateCheck if needed
+            if (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue) {
+                try {
+                    Invoke-WebRequest -Uri $CaBundleUrl -OutFile $TempFile -TimeoutSec 30 -UseBasicParsing
+                } catch {
+                    Write-SetupLog -Msg "Invoke-WebRequest failed, trying Start-BitsTransfer..." -Type 'WARN'
+                    if (Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue) {
+                        Start-BitsTransfer -Source $CaBundleUrl -Destination $TempFile -ErrorAction Stop
+                    } else {
+                        throw "Could not download SSL certificates: $_"
+                    }
+                }
+            } else {
+                throw "Invoke-WebRequest not available"
+            }
+            
+            if (Test-Path $TempFile) {
+                # Copy to both MSYS2 certificate locations
+                $DestDirs = @(
+                    (Split-Path $CaBundleMsys2Path -Parent),
+                    (Split-Path $CaBundleMsys2TrustPath -Parent)
+                )
+                foreach ($Dir in $DestDirs) {
+                    if (-not (Test-Path $Dir)) {
+                        New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+                    }
+                }
+                
+                if (Test-Path $CaBundleMsys2Path) { Remove-Item $CaBundleMsys2Path -Force }
+                if (Test-Path $CaBundleMsys2TrustPath) { Remove-Item $CaBundleMsys2TrustPath -Force }
+                
+                Copy-Item $TempFile $CaBundleMsys2Path -Force
+                Copy-Item $TempFile $CaBundleMsys2TrustPath -Force
+                
+                Remove-Item $TempFile -Force
+                Write-SetupLog -Msg 'SSL certificates updated successfully' -Type 'SUCCESS'
+            }
+        } catch {
+            Write-SetupLog -Msg "Failed to update SSL certificates: $($_.Exception.Message)" -Type 'WARN'
+        }
+    }
+    
+    # Now try pacman update with --trust-all as fallback
     Write-SetupLog -Msg 'Updating package database...'
     $UpdateArgs = '-Syu --noconfirm --disable-download-timeout'
     $UpdateProcess = Start-Process -FilePath $PacmanPath -ArgumentList $UpdateArgs -Wait -PassThru -NoNewWindow
     if ($UpdateProcess.ExitCode -ne 0) {
-        Write-SetupLog -Msg "pacman update failed with exit code $($UpdateProcess.ExitCode)" -Type 'WARN'
+        Write-SetupLog -Msg "pacman update failed with exit code $($UpdateProcess.ExitCode), trying with --trust-all..." -Type 'WARN'
+        $UpdateArgs = '-Syu --noconfirm --disable-download-timeout --trust-all'
+        $UpdateProcess = Start-Process -FilePath $PacmanPath -ArgumentList $UpdateArgs -Wait -PassThru -NoNewWindow
+        if ($UpdateProcess.ExitCode -ne 0) {
+            Write-SetupLog -Msg "pacman update with --trust-all also failed with exit code $($UpdateProcess.ExitCode)" -Type 'WARN'
+        }
     }
 
     Write-SetupLog -Msg 'Installing gcc, g++, gdb, make via pacman...'
