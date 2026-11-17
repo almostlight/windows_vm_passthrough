@@ -110,8 +110,8 @@ if (-not $WhatIf -and -not ([Security.Principal.WindowsPrincipal]`
         }
     } else {
         Invoke-WebRequest $ScriptUrl -OutFile $ElevatedScript -UseBasicParsing
-        Get-RawRepositoryFile -RelativePath 'Windows/SetupFunctions.ps1' -Out $ElevatedFunctionsScript
-        Get-RawRepositoryFile -RelativePath 'Windows/msys2_setup.ps1' -Out $ElevatedMsys2Script
+        Invoke-WebRequest "https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/SetupFunctions.ps1" -OutFile $ElevatedFunctionsScript -UseBasicParsing
+        Invoke-WebRequest "https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/msys2_setup.ps1" -OutFile $ElevatedMsys2Script -UseBasicParsing
     }
 
     $Shell = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
@@ -1274,7 +1274,7 @@ try {
                 New-Item $P -ErrorAction SilentlyContinue | Out-Null
             }
             Safe-Set-ItemProperty -Path $P -Name 'AppsUseLightTheme' -Value 0 -Type DWord
-            Safe-Set-ItemProperty -Path $P -Name 'SystemUseLightTheme' -Value 0 -Type DWord
+            Safe-Set-ItemProperty -Path $P -Name 'SystemUsesLightTheme' -Value 0 -Type DWord
             Safe-Set-ItemProperty -Path $P -Name 'EnableTransparency' -Value 0 -Type DWord
             
             # Broadcast theme change to apply dark mode immediately
