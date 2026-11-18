@@ -44,10 +44,10 @@
   "blacklist": [],
 
 "manage_rules": [
+  { "kind": "Class", "id": "SunAwtFrame" },
   { "kind": "Exe", "id": "MATLAB.exe" }
 ],
 "float_rules": [
-  { "kind": "Class", "id": "SunAwtFrame" },
   { "kind": "Class", "id": "ApplicationFrameWindow" },
   { "kind": "Class", "id": "AutoHotkeyGUI" },
   { "kind": "Class", "id": "AutoHotkey" },
