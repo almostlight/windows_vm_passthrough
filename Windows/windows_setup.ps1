@@ -3,19 +3,20 @@
     Comprehensive Windows system setup, software installation, and configuration.
 
 .DESCRIPTION
-    This script performs a complete Windows setup including:
-    - Package manager installation (winget)
-    - Font installation (FiraCode Nerd Font, Bai Jamjuree)
+    Runs a complete Windows setup as a sequence of named phases and steps:
+    - Package manager (winget) and font installation
     - Software installation via winget
-    - MSYS2 development environment configuration (via separate script)
-    - Dotfiles and configuration deployment
+    - MSYS2 development environment (via msys2_setup.ps1)
+    - Dotfiles and home configuration deployment
     - PowerToys configuration
-    - Optional WSL installation
-    - System and desktop settings configuration
-    - Debloat operations
+    - Optional Fedora WSL installation
+    - System and desktop settings, debloat, and third-party autostart removal
+
+    Shared helpers live in SetupFunctions.ps1 (dot-sourced below). This file
+    contains only the setup-specific step functions and the main flow.
 
 .PARAMETER WhatIf
-    If specified, shows what would be done without making any changes.
+    Shows what would be done without making any changes.
 
 .EXAMPLE
     .\windows_setup.ps1
@@ -23,14 +24,14 @@
 
 .EXAMPLE
     .\windows_setup.ps1 -WhatIf
-    Shows what would be configured without making changes.
+    Prints the phases and steps without making changes.
 
 .NOTES
     File Name: windows_setup.ps1
     Author: AlmostLight
     License: As-is
-    
-    The script requires administrator privileges and will self-elevate if needed.
+
+    Requires administrator privileges; self-elevates via UAC if needed.
     Logs are written to %USERPROFILE%\scripts\setup.<timestamp>.log
 #>
 
@@ -40,1396 +41,1729 @@ param (
 )
 
 $ErrorActionPreference = 'Continue'
-$ScriptUrl = 'https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/windows_setup.ps1'
-$PromptTimeoutSeconds = 5
-$HadErrors = $False
-$SetupRunId = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
-$WorkPath = Join-Path $Env:TEMP "WindowsSetup-$PID"
 
-# Dot-source shared functions
-$SetupFunctionsPath = if ($PSScriptRoot) {
-    Join-Path $PSScriptRoot 'SetupFunctions.ps1'
-} else {
-    $Null
-}
+$Script:RepoRawBase = 'https://raw.githubusercontent.com/almostlight/WindowsSetup/main'
+$Script:ScriptUrl = "$Script:RepoRawBase/Windows/windows_setup.ps1"
+$Script:PromptTimeoutSeconds = 5
+$Script:HadErrors = $False
+$Script:WhatIf = $WhatIf
+$Script:SetupRunId = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
+$Script:WorkPath = Join-Path $Env:TEMP "WindowsSetup-$PID"
 
-if ($SetupFunctionsPath -and (Test-Path $SetupFunctionsPath)) {
-    . $SetupFunctionsPath
-} elseif ($PSCommandPath) {
-    # If running from a file path (even via pipeline), try to find SetupFunctions.ps1 in the same directory
-    $ScriptDirectory = Split-Path $PSCommandPath -Parent
-    if ($ScriptDirectory -and (Test-Path (Join-Path $ScriptDirectory 'SetupFunctions.ps1'))) {
-        . (Join-Path $ScriptDirectory 'SetupFunctions.ps1')
-    } else {
-        # Download from repository as fallback
-        $TempFunctionsPath = Join-Path $Env:TEMP "SetupFunctions-$PID.ps1"
-        try {
-            Invoke-WebRequest "https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/SetupFunctions.ps1" -OutFile $TempFunctionsPath -UseBasicParsing -ErrorAction Stop
-            . $TempFunctionsPath
-            Remove-Item $TempFunctionsPath -Force -ErrorAction SilentlyContinue
-        } catch {
-            throw "SetupFunctions.ps1 not found locally and could not be downloaded: $_"
+# App name fragments used to find and disable third-party autostart entries
+$Script:AutostartAppPatterns = @(
+    'Discord', 'Teams', 'Skype', 'Slack', 'Zoom', 'Spotify', 'Signal',
+    'Notion', 'Nextcloud', 'qBittorrent', 'OpenVPN', 'Tailscale', 'HWiNFO',
+    'Steam', 'EpicGamesLauncher', 'Adobe', 'OneDrive'
+)
+
+#region Bootstrap
+
+function Get-SetupFunctionsPath {
+    <#
+    .SYNOPSIS
+        Locates SetupFunctions.ps1 next to this script, or downloads it.
+    .DESCRIPTION
+        Checks $PSScriptRoot and the $PSCommandPath directory first; falls
+        back to downloading from the raw repository into %TEMP%.
+    .EXAMPLE
+        . (Get-SetupFunctionsPath)
+    #>
+    [CmdletBinding()]
+    param ()
+    $Candidates = @()
+    if ($PSScriptRoot) {
+        $Candidates += Join-Path $PSScriptRoot 'SetupFunctions.ps1'
+    }
+    if ($PSCommandPath) {
+        $Candidates += Join-Path (Split-Path $PSCommandPath -Parent) 'SetupFunctions.ps1'
+    }
+    foreach ($Candidate in ($Candidates | Select-Object -Unique)) {
+        if (Test-Path $Candidate -PathType Leaf) {
+            return $Candidate
         }
     }
-} else {
-    # Running from pipeline (e.g., irm | iex), download SetupFunctions.ps1
-    $TempFunctionsPath = Join-Path $Env:TEMP "SetupFunctions-$PID.ps1"
-    try {
-        Invoke-WebRequest "https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/SetupFunctions.ps1" -OutFile $TempFunctionsPath -UseBasicParsing -ErrorAction Stop
-        . $TempFunctionsPath
-        Remove-Item $TempFunctionsPath -Force -ErrorAction SilentlyContinue
-    } catch {
-        throw "SetupFunctions.ps1 could not be downloaded: $_"
-    }
+    $TempPath = Join-Path $Env:TEMP "SetupFunctions-$PID.ps1"
+    Invoke-WebRequest "$Script:RepoRawBase/Windows/SetupFunctions.ps1" `
+        -OutFile $TempPath -UseBasicParsing -ErrorAction Stop
+    return $TempPath
 }
 
-if (-not $WhatIf -and -not ([Security.Principal.WindowsPrincipal]`
-    [Security.Principal.WindowsIdentity]::GetCurrent()
-).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+function Test-IsAdministrator {
+    <#
+    .SYNOPSIS
+        Returns $True when the current process runs elevated.
+    .EXAMPLE
+        if (-not (Test-IsAdministrator)) { ... }
+    #>
+    [CmdletBinding()]
+    param ()
+    $Principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    return $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
 
+function Start-ElevatedSetup {
+    <#
+    .SYNOPSIS
+        Re-runs this script elevated via UAC and exits with its exit code.
+    .DESCRIPTION
+        Stages this script plus its companion files (SetupFunctions.ps1,
+        msys2_setup.ps1, windows-startup.ps1) into %TEMP%, or downloads them
+        when running from a pipeline, then launches an elevated PowerShell.
+    .EXAMPLE
+        Start-ElevatedSetup
+    #>
+    [CmdletBinding()]
+    param ()
     $ElevatedScript = Join-Path $Env:TEMP "windows-setup-$PID.ps1"
-    $LocalStartupScript = if ($PSScriptRoot) {
-        Join-Path $PSScriptRoot 'home\scripts\windows-startup.ps1'
-    }
-    $ElevatedStartupScript = Join-Path $Env:TEMP 'windows-setup-startup.ps1'
-    $ElevatedFunctionsScript = Join-Path $Env:TEMP 'SetupFunctions.ps1'
-    $ElevatedMsys2Script = Join-Path $Env:TEMP 'msys2_setup.ps1'
-    
-    if ($PSCommandPath -and (Test-Path $PSCommandPath -PathType Leaf)) {
-        Copy-Item $PSCommandPath $ElevatedScript -Force
-        if (Test-Path $LocalStartupScript -PathType Leaf) {
-            Copy-Item $LocalStartupScript $ElevatedStartupScript -Force
-        }
-        $SetupFunctionsSource = Join-Path $PSScriptRoot 'SetupFunctions.ps1'
-        if (Test-Path $SetupFunctionsSource -PathType Leaf) {
-            Copy-Item $SetupFunctionsSource $ElevatedFunctionsScript -Force
-        }
-        $Msys2SetupSource = Join-Path $PSScriptRoot 'msys2_setup.ps1'
-        if (Test-Path $Msys2SetupSource -PathType Leaf) {
-            Copy-Item $Msys2SetupSource $ElevatedMsys2Script -Force
-        }
-    } else {
-        Invoke-WebRequest $ScriptUrl -OutFile $ElevatedScript -UseBasicParsing
-        Invoke-WebRequest "https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/SetupFunctions.ps1" -OutFile $ElevatedFunctionsScript -UseBasicParsing
-        Invoke-WebRequest "https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/msys2_setup.ps1" -OutFile $ElevatedMsys2Script -UseBasicParsing
-    }
-
-    $Shell = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
-    if (-not $Shell) {
-        $Shell = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
-    }
-    
-    $Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$ElevatedScript`""
-    if (-not $Shell) {
-        throw 'Could not find PowerShell to run the elevated setup.'
-    }
-
-
+    $StagedFiles = @(
+        $ElevatedScript,
+        (Join-Path $Env:TEMP 'windows-setup-startup.ps1'),
+        (Join-Path $Env:TEMP 'SetupFunctions.ps1'),
+        (Join-Path $Env:TEMP 'msys2_setup.ps1')
+    )
     try {
-        $Process = Start-Process $Shell -ArgumentList $Arguments -Verb RunAs -Wait -PassThru -ErrorAction Stop
-    } catch {
-        throw "Could not start the elevated setup. Approve the UAC prompt and try again. $($_.Exception.Message)"
+        if ($PSCommandPath -and (Test-Path $PSCommandPath -PathType Leaf)) {
+            Copy-Item $PSCommandPath $ElevatedScript -Force
+            $LocalFiles = @(
+                @{ Source = Join-Path $PSScriptRoot 'home\scripts\windows-startup.ps1'; Target = $StagedFiles[1] }
+                @{ Source = Join-Path $PSScriptRoot 'SetupFunctions.ps1'; Target = $StagedFiles[2] }
+                @{ Source = Join-Path $PSScriptRoot 'msys2_setup.ps1'; Target = $StagedFiles[3] }
+            )
+            foreach ($File in $LocalFiles) {
+                if (Test-Path $File.Source -PathType Leaf) {
+                    Copy-Item $File.Source $File.Target -Force
+                }
+            }
+        } else {
+            Get-File -Url $Script:ScriptUrl -Out $ElevatedScript
+            Get-RawRepositoryFile -RelativePath 'Windows/SetupFunctions.ps1' -Out $StagedFiles[2]
+            Get-RawRepositoryFile -RelativePath 'Windows/msys2_setup.ps1' -Out $StagedFiles[3]
+        }
+
+        $Shell = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+        if (-not $Shell) {
+            $Shell = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
+        }
+        if (-not $Shell) {
+            throw 'Could not find PowerShell to run the elevated setup.'
+        }
+
+        $Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$ElevatedScript`""
+        try {
+            $Process = Start-Process $Shell -ArgumentList $Arguments -Verb RunAs -Wait -PassThru -ErrorAction Stop
+        } catch {
+            throw "Could not start the elevated setup. Approve the UAC prompt and try again. $($_.Exception.Message)"
+        }
+        exit $Process.ExitCode
+    } finally {
+        foreach ($StagedFile in $StagedFiles) {
+            Remove-Item $StagedFile -Force -ErrorAction SilentlyContinue
+        }
     }
-    
-    Remove-Item $ElevatedScript -Force -ErrorAction SilentlyContinue
-    Remove-Item $ElevatedStartupScript -Force -ErrorAction SilentlyContinue
-    Remove-Item $ElevatedFunctionsScript -Force -ErrorAction SilentlyContinue
-    Remove-Item $ElevatedMsys2Script -Force -ErrorAction SilentlyContinue
-    exit $Process.ExitCode
 }
 
-try {
-    $Date = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    $BasePath = [Environment]::GetFolderPath('UserProfile')
-    $Downloads = Join-Path $BasePath 'Downloads'
-    $ScriptsPath = Join-Path $BasePath 'scripts'
-    $LogPath = Join-Path $ScriptsPath "setup.$SetupRunId.log"
+$SetupFunctionsPath = Get-SetupFunctionsPath
+. $SetupFunctionsPath
+if ($SetupFunctionsPath -like (Join-Path $Env:TEMP 'SetupFunctions-*.ps1')) {
+    Remove-Item $SetupFunctionsPath -Force -ErrorAction SilentlyContinue
+}
 
-    if ($WhatIf) {
-        Write-Host '[WHATIF] Provisioning started'
-    } else {
-        New-Item -ItemType Directory -Force -Path $Downloads, $ScriptsPath, $WorkPath | Out-Null
-        Set-Content -Path $LogPath -Value "Provisioning started: $Date"
-    }
+if (-not $WhatIf -and -not (Test-IsAdministrator)) {
+    Start-ElevatedSetup
+}
 
-    function Write-SetupLog {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$Msg,
-            [ValidateSet('INFO', 'WARN', 'ERROR', 'SUCCESS', 'WHATIF')]
-            [string]$Type = 'INFO'
-        )
-        $Line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')][$Type] $Msg"
-        Write-Host $Line
-        if (-not $WhatIf) {
-            Add-Content -Path $LogPath -Value $Line
+#endregion
+
+#region Small local helpers
+
+function Resolve-CompanionScript {
+    <#
+    .SYNOPSIS
+        Finds a companion script next to this script or in %TEMP%.
+    .DESCRIPTION
+        Used for files that are staged into %TEMP% by the elevated relaunch.
+    .PARAMETER Name
+        File name relative to $PSScriptRoot.
+    .PARAMETER TempName
+        File name in %TEMP% when it differs from -Name.
+    .EXAMPLE
+        $Path = Resolve-CompanionScript -Name 'msys2_setup.ps1'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [string]$TempName = $Name
+    )
+    if ($PSScriptRoot) {
+        $Local = Join-Path $PSScriptRoot $Name
+        if (Test-Path $Local -PathType Leaf) {
+            return $Local
         }
     }
+    $Temp = Join-Path $Env:TEMP $TempName
+    if (Test-Path $Temp -PathType Leaf) {
+        return $Temp
+    }
+    return $Null
+}
 
-    function Write-Phase {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$Name
-        )
-        Write-SetupLog -Msg "PHASE: $Name" -Type 'INFO'
+function Read-YesNoChoice {
+    <#
+    .SYNOPSIS
+        Asks a yes/no question with a timed default of 'n'.
+    .PARAMETER Prompt
+        Question text.
+    .EXAMPLE
+        $All = Read-YesNoChoice -Prompt 'Install all recommended packages? [y/N]'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Prompt
+    )
+    $Response = Read-TimedChoice -Prompt $Prompt -Default 'n' -TimeoutSeconds $Script:PromptTimeoutSeconds
+    if ($Response -eq 'y') {
+        return $True
+    }
+    if ($Response -and $Response -ne 'n') {
+        Write-SetupLog -Msg "Unrecognized choice '$Response'; defaulting to 'n'" -Type 'WARN'
+    }
+    return $False
+}
+
+function Get-AutostartPatternRegex {
+    <#
+    .SYNOPSIS
+        Builds the case-insensitive regex matching autostart app names.
+    .EXAMPLE
+        $Pattern = Get-AutostartPatternRegex
+    #>
+    [CmdletBinding()]
+    param ()
+    if (-not $Script:AutostartAppPatterns -or $Script:AutostartAppPatterns.Count -eq 0) {
+        return '(?!)'  # never-match guard: an empty pattern list must not match everything
+    }
+    return '(?i)(' + (($Script:AutostartAppPatterns |
+        ForEach-Object { [Regex]::Escape($_) }) -join '|') + ')'
+}
+
+#endregion
+
+#region Package manager and fonts
+
+function Install-WingetCli {
+    <#
+    .SYNOPSIS
+        Installs the winget package manager (App Installer) if missing.
+    .EXAMPLE
+        Install-WingetCli
+    #>
+    [CmdletBinding()]
+    param ()
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        $Pkg = Join-Path $Script:Downloads 'winget.msixbundle'
+        Get-File -Url 'https://aka.ms/getwinget' -Out $Pkg -WorkPath $Script:WorkPath
+        Add-AppxPackage $Pkg
+        Start-Sleep -Seconds 5
+    }
+}
+
+function Install-FontFiles {
+    <#
+    .SYNOPSIS
+        Copies font files into %WINDIR%\Fonts and registers them.
+    .PARAMETER FontFiles
+        FileInfo objects of the font files to install.
+    .EXAMPLE
+        Install-FontFiles -FontFiles $Files
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [array]$FontFiles
+    )
+    $FontsPath = Join-Path $Env:WINDIR 'Fonts'
+    $FontRegistryPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
+
+    foreach ($FontFile in $FontFiles) {
+        $Target = Join-Path $FontsPath $FontFile.Name
+        if (-not (Test-Path $Target -PathType Leaf)) {
+            Copy-Item $FontFile.FullName $Target
+        }
+
+        $FontType = switch ([IO.Path]::GetExtension($FontFile.Name).ToLowerInvariant()) {
+            '.otf' { 'OpenType' }
+            default { 'TrueType' }
+        }
+        $FontDisplayName = "$([IO.Path]::GetFileNameWithoutExtension($FontFile.Name)) ($FontType)"
+        New-ItemProperty `
+            -Path $FontRegistryPath `
+            -Name $FontDisplayName `
+            -Value $FontFile.Name `
+            -PropertyType String `
+            -Force | Out-Null
+    }
+}
+
+function Set-WindowsTerminalFont {
+    <#
+    .SYNOPSIS
+        Sets FiraCode Nerd Font Mono as the Windows Terminal default font.
+    .DESCRIPTION
+        Edits profiles.defaults.font in every existing Windows Terminal
+        settings.json via regex (the file may contain comments).
+    .EXAMPLE
+        Set-WindowsTerminalFont
+    #>
+    [CmdletBinding()]
+    param ()
+    $SettingsPaths = @(
+        (Join-Path $Env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'),
+        (Join-Path $Env:LOCALAPPDATA 'Microsoft\Windows Terminal\settings.json')
+    ) | Where-Object { Test-Path $_ -PathType Leaf }
+
+    if (-not $SettingsPaths) {
+        Write-SetupLog -Msg 'Windows Terminal settings were not found; skipping terminal font configuration' -Type 'WARN'
+        return
     }
 
-    function Read-TimedChoice {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$Prompt,
-            [Parameter(Mandatory)]
-            [string]$Default
-        )
-
-        if ([Console]::IsInputRedirected) {
-            return $Default
+    foreach ($SettingsPath in $SettingsPaths) {
+        $Settings = Get-Content $SettingsPath -Raw
+        $DefaultsPattern = '(?s)("profiles"\s*:\s*\{\s*"defaults"\s*:\s*\{)(.*?)("list"\s*:)'
+        $DefaultsMatch = [regex]::Match($Settings, $DefaultsPattern)
+        if (-not $DefaultsMatch.Success) {
+            throw "Could not locate Windows Terminal profiles.defaults in $SettingsPath"
         }
 
-        $InputHandle = [WindowsSetup.ConsoleNative]::GetStdHandle(-10)
-        [uint32]$OriginalMode = 0
-        $RestoreConsoleMode = $InputHandle -ne [IntPtr]::Zero -and`
-            [WindowsSetup.ConsoleNative]::GetConsoleMode($InputHandle, [ref]$OriginalMode)
-        
-        if ($RestoreConsoleMode) {
-            $NoQuickEditMode = [uint32](($OriginalMode -bor 0x0080) -band 0xFFFFFFBF)
-            if (-not [WindowsSetup.ConsoleNative]::SetConsoleMode($InputHandle, $NoQuickEditMode)) {
-                $RestoreConsoleMode = $False
-            }
-        }
-
-        try {
-            $Deadline = [DateTime]::UtcNow.AddSeconds($PromptTimeoutSeconds)
-            $LastShown = -1
-
-            while ($True) {
-                $Remaining = [Math]::Max(0, [Math]::Ceiling(
-                    ($Deadline - [DateTime]::UtcNow).TotalSeconds
-                ))
-                if ($Remaining -ne $LastShown) {
-                    [Console]::Write("`r$Prompt [$Remaining] ")
-                    $LastShown = $Remaining
-                }
-
-                if ([Console]::KeyAvailable) {
-                    $Key = [Console]::ReadKey($True)
-                    if ($Key.Key -eq [ConsoleKey]::Enter) {
-                        [Console]::WriteLine("`r$Prompt [$Remaining] $Default")
-                        return $Default
-                    }
-                    if (-not [char]::IsControl($Key.KeyChar)) {
-                        [Console]::WriteLine("`r$Prompt [$Remaining] $($Key.KeyChar)")
-                        return [string]$Key.KeyChar
-                    }
-                }
-
-                if ([DateTime]::UtcNow -ge $Deadline) {
-                    [Console]::WriteLine("`r$Prompt [0] $Default")
-                    return $Default
-                }
-
-                Start-Sleep -Milliseconds 100
-            }
-        } finally {
-            if ($RestoreConsoleMode) {
-                [WindowsSetup.ConsoleNative]::SetConsoleMode($InputHandle, $OriginalMode) | Out-Null
-            }
-        }
-    }
-
-    function Invoke-Step {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$Name,
-            [Parameter(Mandatory)]
-            [ScriptBlock]$ScriptBlock
-        )
-
-        Write-SetupLog -Msg "RUN: $Name" -Type 'INFO'
-
-        if ($WhatIf) {
-            Write-SetupLog -Msg "WHATIF: Would run $Name" -Type 'WHATIF'
-            return
-        }
-
-        $PreviousErrorActionPreference = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = 'Stop'
-            & $ScriptBlock
-        } catch {
-            Write-SetupLog -Msg "FAILED: $Name - $_" -Type 'ERROR'
-            $Global:HadErrors = $True
-        } finally {
-            $ErrorActionPreference = $PreviousErrorActionPreference
-        }
-    }
-
-    function Restart-ExplorerShell {
-        Get-Process -Name 'explorer' -ErrorAction SilentlyContinue |`
-            ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction Stop }
-        Start-Process `
-            -FilePath (Join-Path $Env:WINDIR 'explorer.exe') `
-            -ArgumentList '/factory' `
-            -WindowStyle Hidden `
-            -ErrorAction Stop | Out-Null
-    }
-
-    Write-SetupLog -Msg 'Starting provisioning'
-
-    function Invoke-FinalVerification {
-        Write-Phase -Name 'Verification'
-        if ($WhatIf) {
-            Write-SetupLog -Msg 'WHATIF: Would verify registry, language, startup, and scheduled-task settings' -Type 'WHATIF'
-            return
-        }
-
-        $FailedChecks = [System.Collections.Generic.List[string]]::new()
-        
-        function Assert-SetupCheck {
-            param (
-                [string]$Name,
-                [ScriptBlock]$Test
+        $Defaults = $DefaultsMatch.Groups[2].Value
+        $FontPattern = '(?s)"font"\s*:\s*\{.*?\}'
+        if ([regex]::IsMatch($Defaults, $FontPattern)) {
+            $Defaults = [regex]::Replace(
+                $Defaults,
+                $FontPattern,
+                '"font": { "face": "FiraCode Nerd Font Mono" }',
+                1
             )
-            try {
-                if (& $Test) {
-                    Write-SetupLog -Msg "PASS: $Name" -Type 'SUCCESS'
-                } else {
-                    Write-SetupLog -Msg "FAIL: $Name" -Type 'ERROR'
-                    $Script:FailedChecks.Add($Name) | Out-Null
-                }
-            } catch {
-                Write-SetupLog -Msg "FAIL: $Name - $($_.Exception.Message)" -Type 'ERROR'
-                $Script:FailedChecks.Add($Name) | Out-Null
-            }
-        }
-
-        Assert-SetupCheck -Name 'Input method indicator hidden' -Test {
-            try {
-                $ShowStatus = Get-ItemPropertyValue 'HKCU:\Control Panel\Input Method' -Name 'ShowStatus' -ErrorAction Stop
-                return $ShowStatus -eq 2
-            } catch {
-                return $False
-            }
-        }
-
-        Assert-SetupCheck -Name 'Taskbar controls hidden' -Test {
-            try {
-                $Advanced = Get-ItemProperty `
-                    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' `
-                    -ErrorAction Stop
-                return ($Advanced.SearchboxTaskbarMode -eq 0) -and`
-                    ($Advanced.TaskbarSearchMode -eq 0) -and`
-                    ($Advanced.ShowTaskViewButton -eq 0) -and`
-                    ($Advanced.ShowCopilotButton -eq 0)
-            } catch {
-                return $False
-            }
-        }
-
-        Assert-SetupCheck -Name 'Polish keyboard layout configured' -Test {
-            try {
-                $Polish = Get-WinUserLanguageList |`
-                    Where-Object LanguageTag -eq 'pl-PL' |`
-                    Select-Object -First 1
-                if ($Polish -eq $Null) { return $False }
-                return $Polish.InputMethodTips -contains '0415:00000415'
-            } catch {
-                return $False
-            }
-        }
-
-        Assert-SetupCheck -Name 'Startup script deployed' -Test {
-            Test-Path (Join-Path $BasePath 'scripts\windows-startup.ps1') -PathType Leaf
-        }
-
-        Assert-SetupCheck -Name 'Graphical startup task registered' -Test {
-            $Null -ne (Get-ScheduledTask -TaskName 'Graphical Environment Startup' -ErrorAction Stop)
-        }
-
-        Assert-SetupCheck -Name 'Komorebi watchdog task registered' -Test {
-            $Null -ne (Get-ScheduledTask -TaskName 'Komorebi Process Watchdog' -ErrorAction Stop)
-        }
-
-        if ($FailedChecks.Count -gt 0) {
-            $Global:HadErrors = $True
-            Write-SetupLog -Msg "Verification failed for $($FailedChecks.Count) check(s)" -Type 'ERROR'
         } else {
-            Write-SetupLog -Msg 'Verification passed for all 6 checks' -Type 'SUCCESS'
+            $Defaults = "`n            `"font`": { `"face`": `"FiraCode Nerd Font Mono`" }," + $Defaults
         }
+
+        $Settings = $Settings.Substring(0, $DefaultsMatch.Groups[2].Index) +`
+            $Defaults +`
+            $Settings.Substring($DefaultsMatch.Groups[2].Index + $DefaultsMatch.Groups[2].Length)
+        Set-Content $SettingsPath $Settings -Encoding utf8
+        Write-SetupLog -Msg "Set Windows Terminal default font to FiraCode Nerd Font Mono in $SettingsPath"
+    }
+}
+
+function Install-Fonts {
+    <#
+    .SYNOPSIS
+        Installs FiraCode Nerd Font and Bai Jamjuree system-wide.
+    .DESCRIPTION
+        Skips when both fonts are already present. Downloads FiraCode from the
+        nerd-fonts release and Bai Jamjuree from google/fonts, registers the
+        fonts, sets the Segoe UI font substitution, and configures Windows
+        Terminal. Temporary archives are cleaned up in a finally block.
+    .EXAMPLE
+        Install-Fonts
+    #>
+    [CmdletBinding()]
+    param ()
+    $FontsPath = Join-Path $Env:WINDIR 'Fonts'
+
+    $FiraCodeFonts = Get-ChildItem $FontsPath -File | Where-Object { $_.Name -like 'FiraCodeNerdFont*.ttf' }
+    $BaiJamjureeFonts = Get-ChildItem $FontsPath -File |
+        Where-Object { $_.Name -like '*BaiJamjuree*.ttf' -or $_.Name -like '*BaiJamjuree*.otf' }
+
+    if ($FiraCodeFonts.Count -gt 0 -and $BaiJamjureeFonts.Count -gt 0) {
+        Write-SetupLog -Msg 'FiraCode Nerd Font and Bai Jamjuree fonts are already installed, skipping font installation'
+        Write-SetupLog -Msg 'Set the Windows UI font substitution to FiraCode Nerd Font; sign out or restart to apply it'
+        Set-WindowsTerminalFont
+        return
     }
 
-    function Get-File {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$Url,
-            [Parameter(Mandatory)]
-            [string]$Out,
-            [string]$ExpectedSha256
-        )
+    $FontArchive = Join-Path $Script:Downloads 'WindowsSetup-fonts'
+    $FiraCodeArchive = Join-Path $Script:Downloads 'FiraCode.zip'
 
-        $DownloadPath = Join-Path $WorkPath ([IO.Path]::GetFileName($Out) + ".$PID.download")
+    try {
+        $FiraCodeAsset = Get-LatestGitHubAsset -Repository 'ryanoasis/nerd-fonts' -AssetName 'FiraCode.zip'
+        Get-File -Url $FiraCodeAsset.Url -Out $FiraCodeArchive -ExpectedSha256 $FiraCodeAsset.Sha256 -WorkPath $Script:WorkPath
 
-        for ($I = 0; $I -lt 3; $I++) {
-            try {
-                Remove-Item $DownloadPath -Force -ErrorAction SilentlyContinue
-                Invoke-WebRequest $Url -OutFile $DownloadPath -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop
-                $Download = Get-Item $DownloadPath -ErrorAction Stop
-                if ($Download.Length -eq 0) {
-                    throw "Downloaded file was empty: $Url"
+        if (Test-Path $FontArchive) {
+            Remove-Item $FontArchive -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $FontArchive | Out-Null
+
+        $FiraCodeDirectory = Join-Path $FontArchive 'FiraCode'
+        $BaiJamjureeDirectory = Join-Path $FontArchive 'BaiJamjuree'
+        Expand-Archive $FiraCodeArchive $FiraCodeDirectory -Force
+
+        New-Item -ItemType Directory -Force -Path $BaiJamjureeDirectory | Out-Null
+        $BaiJamjureeAssets = Invoke-RestMethod `
+            'https://api.github.com/repos/google/fonts/contents/ofl/baijamjuree' `
+            -Headers @{ 'User-Agent' = 'WindowsSetup' } |`
+            Where-Object { $_.Name -match '\.(ttf|otf)$' }
+        foreach ($Asset in $BaiJamjureeAssets) {
+            Get-File -Url "https://raw.githubusercontent.com/google/fonts/main/ofl/baijamjuree/$($Asset.Name)" `
+                -Out (Join-Path $BaiJamjureeDirectory $Asset.Name) -WorkPath $Script:WorkPath
+        }
+
+        $FiraCodeFiles = Get-ChildItem $FiraCodeDirectory -Recurse -File |
+            Where-Object { $_.Name -like 'FiraCodeNerdFont*.ttf' }
+        $BaiJamjureeFiles = Get-ChildItem $BaiJamjureeDirectory -Recurse -File |
+            Where-Object { $_.Extension -in @('.ttf', '.otf') }
+
+        if (-not $FiraCodeFiles) {
+            throw 'FiraCode Nerd Font files were not found in the downloaded archive.'
+        }
+        if (-not $BaiJamjureeFiles) {
+            throw 'Bai Jamjuree font files were not found in the downloaded archive.'
+        }
+
+        Install-FontFiles (@($FiraCodeFiles) + @($BaiJamjureeFiles))
+
+        $FontSubstitutesPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontSubstitutes'
+        New-Item -Path $FontSubstitutesPath -Force | Out-Null
+        New-ItemProperty `
+            -Path $FontSubstitutesPath `
+            -Name 'Segoe UI' `
+            -Value 'FiraCode Nerd Font' `
+            -PropertyType String `
+            -Force | Out-Null
+
+        Write-SetupLog -Msg 'Installed FiraCode NF, FiraCode Mono NF, and Bai Jamjuree system-wide'
+        Write-SetupLog -Msg 'Set the Windows UI font substitution to FiraCode Nerd Font; sign out or restart to apply it'
+
+        Set-WindowsTerminalFont
+    } finally {
+        Remove-Item $FontArchive -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item $FiraCodeArchive -Force -ErrorAction SilentlyContinue
+    }
+}
+
+#endregion
+
+#region Winget packages
+
+function Invoke-WingetInstallWithKeepAlive {
+    <#
+    .SYNOPSIS
+        Runs a silent winget install, nudging stdin so it cannot stall.
+    .DESCRIPTION
+        Returns the winget process exit code.
+    .PARAMETER Id
+        Winget package ID, e.g. 'Git.Git'.
+    .EXAMPLE
+        $Code = Invoke-WingetInstallWithKeepAlive -Id 'Git.Git'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Id
+    )
+    $WingetPath = (Get-Command winget -ErrorAction Stop).Source
+    $StartInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $StartInfo.FileName = $WingetPath
+    $StartInfo.Arguments = "install -e --id `"$Id`" --silent --accept-package-agreements --accept-source-agreements"
+    $StartInfo.UseShellExecute = $False
+    $StartInfo.RedirectStandardInput = $True
+
+    $Process = New-Object System.Diagnostics.Process
+    $Process.StartInfo = $StartInfo
+    try {
+        if (-not $Process.Start()) {
+            throw "Could not start winget for $Id"
+        }
+        while (-not $Process.WaitForExit(15000)) {
+            $Process.StandardInput.WriteLine()
+            $Process.StandardInput.Flush()
+        }
+        return $Process.ExitCode
+    } finally {
+        $Process.StandardInput.Close()
+        $Process.Dispose()
+    }
+}
+
+function Get-UserInstalledPackageIds {
+    <#
+    .SYNOPSIS
+        Lists installed winget package IDs from the non-elevated user context.
+    .DESCRIPTION
+        Admin context does not see user-installed packages (e.g. Spotify), so
+        winget list is run via a hidden powershell.exe process. Returns a
+        hashtable keyed by package ID.
+    .EXAMPLE
+        $Ids = Get-UserInstalledPackageIds
+    #>
+    [CmdletBinding()]
+    param ()
+    $InstalledPackageIds = @{}
+    $WingetPath = (Get-Command winget -ErrorAction Stop).Source
+    $PowershellPath = Join-Path $Env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+    $Command = $WingetPath + ' list --accept-source-agreements --disable-interactivity'
+    $Base64Command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
+    $Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $Base64Command
+
+    try {
+        $TempOutput = Join-Path $Env:TEMP "winget-list-user-$PID.txt"
+        $Process = Start-Process -FilePath $PowershellPath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $TempOutput
+        if ($Process.ExitCode -eq 0 -and (Test-Path $TempOutput)) {
+            $Output = Get-Content $TempOutput -Raw
+            $Output -split '\r?\n' | ForEach-Object {
+                if ($_ -match '\b([^\s]+)\s') {
+                    $InstalledPackageIds[$Matches[1]] = $True
                 }
-                if ($ExpectedSha256) {
-                    $ActualSha256 = (Get-FileHash $DownloadPath -Algorithm SHA256).Hash
-                    if ($ActualSha256 -ne $ExpectedSha256.ToUpperInvariant()) {
-                        throw "SHA-256 mismatch for $Url. Expected $ExpectedSha256, got $ActualSha256"
-                    }
-                }
-                Move-Item $DownloadPath $Out -Force -ErrorAction Stop
+            }
+        }
+        Remove-Item $TempOutput -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-SetupLog -Msg ("Failed to get user installed packages: {0}" -f $_.Exception.Message) -Type 'WARN'
+    }
+    return $InstalledPackageIds
+}
+
+function Install-SpotifyNonElevated {
+    <#
+    .SYNOPSIS
+        Installs Spotify without admin privileges via a hidden user process.
+    .DESCRIPTION
+        Treats exit codes 0, 1, 43, and -1978335189 as success.
+    .EXAMPLE
+        Install-SpotifyNonElevated
+    #>
+    [CmdletBinding()]
+    param ()
+    $Id = 'Spotify.Spotify'
+    Write-SetupLog -Msg "Installing $Id (without admin privileges)"
+
+    $WingetPath = (Get-Command winget -ErrorAction Stop).Source
+    $PowershellPath = Join-Path $Env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $Command = $WingetPath + ' install -e --id ' + $Id + ' --silent --accept-package-agreements --accept-source-agreements'
+    $Base64Command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
+    $Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $Base64Command
+
+    try {
+        $Process = Start-Process -FilePath $PowershellPath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
+        # 0 = success; 1 = general success in some winget versions;
+        # 43 (0x2B) and -1978335189 (0x8A15002B) = no newer version available
+        if ($Process.ExitCode -ne 0 -and $Process.ExitCode -ne -1978335189 -and
+            $Process.ExitCode -ne 43 -and $Process.ExitCode -ne 1) {
+            Write-SetupLog -Msg "Non-elevated winget install failed for $Id with exit code $($Process.ExitCode)" -Type 'WARN'
+        }
+    } catch {
+        Write-SetupLog -Msg ("Failed to start non-elevated winget install for {0}: {1}" -f $Id, $_.Exception.Message) -Type 'WARN'
+    }
+}
+
+function Install-SetupPackage {
+    <#
+    .SYNOPSIS
+        Installs one winget package with retries on transient errors.
+    .DESCRIPTION
+        Exit codes 0 and -1978335189 count as success (installed/up-to-date).
+        -1978335146 and -1978335212 are retried up to 3 times; other failures
+        are logged as warnings without aborting the setup.
+    .PARAMETER Id
+        Winget package ID.
+    .EXAMPLE
+        Install-SetupPackage -Id 'Git.Git'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Id
+    )
+    Write-SetupLog -Msg "Installing $Id"
+
+    $MaxRetries = 3
+    $RetryCount = 0
+    $LastExitCode = -1
+
+    while ($RetryCount -lt $MaxRetries) {
+        $ExitCode = Invoke-WingetInstallWithKeepAlive -Id $Id
+        $LastExitCode = $ExitCode
+
+        if ($ExitCode -eq 0 -or $ExitCode -eq -1978335189) {
+            Write-SetupLog -Msg "Package $Id installed or already up-to-date"
+            return
+        }
+
+        if ($ExitCode -eq -1978335146 -or $ExitCode -eq -1978335212) {
+            $RetryCount++
+            Write-SetupLog -Msg "Winget failed for $Id with exit code $ExitCode, retry $RetryCount/$MaxRetries..." -Type 'WARN'
+            Start-Sleep -Seconds 10
+
+            $Installed = $Null | & winget list --exact --id $Id `
+                --accept-source-agreements --disable-interactivity 2>&1 |
+                Out-String
+            if ($Installed -match '(?im)\b$([regex]::Escape($Id))\b') {
+                Write-SetupLog -Msg "Package $Id installed successfully on retry"
                 return
-            } catch {
-                if ($I -eq 2) {
-                    throw "Download failed after 3 attempts: $Url - $($_.Exception.Message)"
-                }
-                Start-Sleep -Seconds 2
             }
+        } else {
+            break
         }
     }
 
-    function Get-RawRepositoryFile {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$RelativePath,
-            [Parameter(Mandatory)]
-            [string]$Out
-        )
-        Get-File `
-            "https://raw.githubusercontent.com/almostlight/WindowsSetup/main/$RelativePath" `
-            $Out
+    if ($LastExitCode -ne 0 -and $LastExitCode -ne -1978335189) {
+        Write-SetupLog -Msg "Winget failed for $Id with exit code $LastExitCode after $MaxRetries retries" -Type 'WARN'
     }
+}
 
-    function Get-LatestGitHubAsset {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$Repository,
-            [Parameter(Mandatory)]
-            [string]$AssetName
-        )
+function Install-Packages {
+    <#
+    .SYNOPSIS
+        Installs winget packages from Windows/winget-packages.txt.
+    .DESCRIPTION
+        With -AllRecommended, every non-commented package in the list is
+        installed; otherwise only the strictly necessary packages. Already
+        installed packages are skipped. Spotify is installed non-elevated.
+    .PARAMETER AllRecommended
+        Install all recommended packages instead of the minimal set.
+    .EXAMPLE
+        Install-Packages -AllRecommended
+    #>
+    [CmdletBinding()]
+    param (
+        [switch]$AllRecommended
+    )
+    $PackageList = Join-Path $Env:TEMP 'WindowsSetup-winget-packages.txt'
+    $StrictlyNecessaryPackages = @(
+        'LGUG2Z.komorebi',
+        'LGUG2Z.whkd',
+        'AutoHotkey.AutoHotkey',
+        'Microsoft.PowerToys',
+        'Microsoft.PowerShell',
+        'MSYS2.MSYS2'
+    )
 
-        $Headers = @{ 'User-Agent' = 'WindowsSetup' }
-        
-        # Add GitHub token if available to avoid rate limiting
-        $GitHubToken = $Env:GITHUB_TOKEN
-        if (-not [string]::IsNullOrEmpty($GitHubToken)) {
-            $Headers['Authorization'] = "token $GitHubToken"
-        }
+    try {
+        Get-RawRepositoryFile -RelativePath 'Windows/winget-packages.txt' -Out $PackageList -WorkPath $Script:WorkPath
 
-        try {
-            $Release = Invoke-RestMethod `
-                "https://api.github.com/repos/$Repository/releases/latest" `
-                -Headers $Headers `
-                -ErrorAction Stop
-            $Asset = $Release.assets | Where-Object name -eq $AssetName | Select-Object -First 1
-            if (-not $Asset) {
-                throw "GitHub release asset was not found: $Repository/$AssetName"
-            }
+        $AllRecommendedPackages = Get-Content $PackageList |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -and -not $_.StartsWith('#') }
 
-            [pscustomobject]@{
-                Url = $Asset.browser_download_url
-                Sha256 = if ($Asset.digest -match '^sha256:([a-f0-9]{64})$') {
-                    $Matches[1]
-                } else {
-                    $Null
-                }
-            }
-        } catch {
-            # Retry with exponential backoff if rate limited
-            if ($_.Exception.Message -match 'rate limit') {
-                Write-SetupLog -Msg "GitHub rate limit hit, retrying after delay..." -Type 'WARN'
-                Start-Sleep -Seconds 60
-                try {
-                    $Release = Invoke-RestMethod `
-                        "https://api.github.com/repos/$Repository/releases/latest" `
-                        -Headers $Headers `
-                        -ErrorAction Stop
-                    $Asset = $Release.assets | Where-Object name -eq $AssetName | Select-Object -First 1
-                    if (-not $Asset) {
-                        throw "GitHub release asset was not found: $Repository/$AssetName"
-                    }
+        $PackagesToInstall = if ($AllRecommended) { $AllRecommendedPackages } else { $StrictlyNecessaryPackages }
 
-                    [pscustomobject]@{
-                        Url = $Asset.browser_download_url
-                        Sha256 = if ($Asset.digest -match '^sha256:([a-f0-9]{64})$') {
-                            $Matches[1]
-                        } else {
-                            $Null
-                        }
-                    }
-                } catch {
-                    throw "GitHub API request failed: $($_.Exception.Message)"
-                }
-            } else {
-                throw "GitHub API request failed: $($_.Exception.Message)"
-            }
-        }
-    }
-
-    function Set-SymbolicLink {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$Source,
-            [Parameter(Mandatory)]
-            [string]$Target
-        )
-        $TargetItem = Get-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue
-        if ($TargetItem) {
-            Remove-Item -LiteralPath $Target -Force -ErrorAction Stop
-        }
-        
-        # Ensure parent directory exists
-        $ParentDir = Split-Path -Parent $Target
-        if (-not (Test-Path $ParentDir -PathType Container)) {
-            New-Item -ItemType Directory -Force -Path $ParentDir | Out-Null
-        }
-        
-        # Verify source exists
-        if (-not (Test-Path $Source -PathType Leaf)) {
-            throw "Source file does not exist: $Source"
-        }
-        
-        New-Item -ItemType SymbolicLink -Path $Target -Target $Source -ErrorAction Stop | Out-Null
-    }
-
-    function Set-DefaultWallpaper {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$RepositoryPath
-        )
-        $SourceWallpaper = Join-Path $RepositoryPath 'home\.config\default.png'
-        if (-not (Test-Path $SourceWallpaper -PathType Leaf)) {
-            throw "Wallpaper file was not found: $SourceWallpaper"
-        }
-
-        $ConfigDir = Join-Path $BasePath '.config'
-        New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
-        $TargetWallpaper = Join-Path $ConfigDir 'default.png'
-        Set-SymbolicLink -Source $SourceWallpaper -Target $TargetWallpaper
-        if (-not [WindowsSetup.ConsoleNative]::SystemParametersInfo(20, 0, $TargetWallpaper, 3)) {
-            $ErrorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-            throw "Could not set wallpaper. Windows error code: $ErrorCode"
-        }
-
-        Write-SetupLog -Msg "Set desktop wallpaper to $TargetWallpaper"
-
-        $SourceLockScreen = Join-Path $RepositoryPath 'home\.config\default_lock.png'
-        if (-not (Test-Path $SourceLockScreen -PathType Leaf)) {
-            Write-SetupLog -Msg "Lock screen image was not found: $SourceLockScreen, skipping lock screen configuration" -Type 'WARN'
-            return
-        }
-
-        $TargetLockScreen = Join-Path $ConfigDir 'default_lock.png'
-        try {
-            Set-SymbolicLink -Source $SourceLockScreen -Target $TargetLockScreen
-        } catch {
-            Write-SetupLog -Msg "Failed to create lock screen symlink: $($_.Exception.Message)" -Type 'WARN'
-        }
-
-        try {
-            $PersonalizationPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP'
-            New-Item -Path $PersonalizationPath -Force -ErrorAction SilentlyContinue | Out-Null
-            New-ItemProperty `
-                -Path $PersonalizationPath `
-                -Name 'LockScreenImagePath' `
-                -Value $TargetLockScreen `
-                -PropertyType String `
-                -Force -ErrorAction SilentlyContinue | Out-Null
-            New-ItemProperty `
-                -Path $PersonalizationPath `
-                -Name 'LockScreenImageUrl' `
-                -Value $TargetLockScreen `
-                -PropertyType String `
-                -Force -ErrorAction SilentlyContinue | Out-Null
-            New-ItemProperty `
-                -Path $PersonalizationPath `
-                -Name 'LockScreenImageStatus' `
-                -Value 1 `
-                -PropertyType DWord `
-                -Force -ErrorAction SilentlyContinue | Out-Null
-            Write-SetupLog -Msg "Set lock screen image to $TargetLockScreen"
-        } catch {
-            Write-SetupLog -Msg "Failed to set lock screen registry values: $($_.Exception.Message)" -Type 'WARN'
-        }
-    }
-
-    function Install-FontFiles {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [array]$FontFiles
-        )
-        $FontsPath = Join-Path $Env:WINDIR 'Fonts'
-        $FontRegistryPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
-
-        foreach ($FontFile in $FontFiles) {
-            $Target = Join-Path $FontsPath $FontFile.Name
-            if (-not (Test-Path $Target -PathType Leaf)) {
-                Copy-Item $FontFile.FullName $Target
-            }
-
-            $FontType = switch ([IO.Path]::GetExtension($FontFile.Name).ToLowerInvariant()) {
-                '.otf' { 'OpenType' }
-                default { 'TrueType' }
-            }
-            $FontDisplayName = "$([IO.Path]::GetFileNameWithoutExtension($FontFile.Name)) ($FontType)"
-            New-ItemProperty `
-                -Path $FontRegistryPath `
-                -Name $FontDisplayName `
-                -Value $FontFile.Name `
-                -PropertyType String `
-                -Force | Out-Null
-        }
-    }
-
-    function Set-WindowsTerminalFont {
-        $SettingsPaths = @(
-            (Join-Path $Env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'),
-            (Join-Path $Env:LOCALAPPDATA 'Microsoft\Windows Terminal\settings.json')
-        ) | Where-Object { Test-Path $_ -PathType Leaf }
-
-        if (-not $SettingsPaths) {
-            Write-SetupLog -Msg 'Windows Terminal settings were not found; skipping terminal font configuration' -Type 'WARN'
-            return
-        }
-
-        foreach ($SettingsPath in $SettingsPaths) {
-            $Settings = Get-Content $SettingsPath -Raw
-            $DefaultsPattern = '(?s)("profiles"\s*:\s*\{\s*"defaults"\s*:\s*\{)(.*?)("list"\s*:)'
-            $DefaultsMatch = [regex]::Match($Settings, $DefaultsPattern)
-            if (-not $DefaultsMatch.Success) {
-                throw "Could not locate Windows Terminal profiles.defaults in $SettingsPath"
-            }
-
-            $Defaults = $DefaultsMatch.Groups[2].Value
-            $FontPattern = '(?s)"font"\s*:\s*\{.*?\}'
-            if ([regex]::IsMatch($Defaults, $FontPattern)) {
-                $Defaults = [regex]::Replace(
-                    $Defaults,
-                    $FontPattern,
-                    '"font": { "face": "FiraCode Nerd Font Mono" }',
-                    1
-                )
-            } else {
-                $Defaults = "`n            `"font`": { `"face`": `"FiraCode Nerd Font Mono`" }," + $Defaults
-            }
-
-            $Settings = $Settings.Substring(0, $DefaultsMatch.Groups[2].Index) +`
-                $Defaults +`
-                $Settings.Substring($DefaultsMatch.Groups[2].Index + $DefaultsMatch.Groups[2].Length)
-            Set-Content $SettingsPath $Settings -Encoding utf8
-            Write-SetupLog -Msg "Set Windows Terminal default font to FiraCode Nerd Font Mono in $SettingsPath"
-        }
-    }
-
-    function Invoke-WingetInstallWithKeepAlive {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$Id
-        )
-        $WingetPath = (Get-Command winget -ErrorAction Stop).Source
-        $StartInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $StartInfo.FileName = $WingetPath
-        $StartInfo.Arguments = "install -e --id `"$Id`" --silent --accept-package-agreements --accept-source-agreements"
-        $StartInfo.UseShellExecute = $False
-        $StartInfo.RedirectStandardInput = $True
-
-        $Process = New-Object System.Diagnostics.Process
-        $Process.StartInfo = $StartInfo
-        try {
-            if (-not $Process.Start()) {
-                throw "Could not start winget for $Id"
-            }
-
-            while (-not $Process.WaitForExit(15000)) {
-                $Process.StandardInput.WriteLine()
-                $Process.StandardInput.Flush()
-            }
-
-            return $Process.ExitCode
-        } finally {
-            $Process.StandardInput.Close()
-            $Process.Dispose()
-        }
-    }
-
-    function Get-UserInstalledPackageIds {
-        # Run winget list in user context to get all installed packages (including user-installed ones like Spotify)
-        # This is necessary because admin context doesn't see user-installed packages
+        # Get all installed packages once, in user context, to speed up checking:
+        # admin context does not see user-installed packages like Spotify
         $InstalledPackageIds = @{}
-        $WingetPath = (Get-Command winget -ErrorAction Stop).Source
-        $PowershellPath = Join-Path $Env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        
-        $Command = $WingetPath + ' list --accept-source-agreements --disable-interactivity'
-        $Base64Command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
-        $Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $Base64Command
-        
         try {
-            $TempOutput = Join-Path $Env:TEMP "winget-list-user-$PID.txt"
-            $Process = Start-Process -FilePath $PowershellPath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $TempOutput
-            if ($Process.ExitCode -eq 0 -and (Test-Path $TempOutput)) {
-                $Output = Get-Content $TempOutput -Raw
-                $Output -split '\r?\n' | ForEach-Object {
+            $InstalledPackageIds = Get-UserInstalledPackageIds
+            if ($InstalledPackageIds.Count -eq 0) {
+                Write-SetupLog -Msg 'User context winget list returned no packages, falling back to admin context' -Type 'WARN'
+                $AllInstalled = winget list --accept-source-agreements --disable-interactivity 2>$Null
+                $AllInstalled -split '\r?\n' | ForEach-Object {
                     if ($_ -match '\b([^\s]+)\s') {
                         $InstalledPackageIds[$Matches[1]] = $True
                     }
                 }
             }
-            Remove-Item $TempOutput -Force -ErrorAction SilentlyContinue
         } catch {
-            Write-SetupLog -Msg ("Failed to get user installed packages: {0}" -f $_.Exception.Message) -Type 'WARN'
+            Write-SetupLog -Msg ("Could not get list of installed packages: {0}" -f $_.Exception.Message) -Type 'WARN'
         }
-        
-        return $InstalledPackageIds
-    }
 
-    function Install-SpotifyNonElevated {
-        $Id = 'Spotify.Spotify'
-        
-        Write-SetupLog -Msg "Installing $Id (without admin privileges)"
-        
-        $WingetPath = (Get-Command winget -ErrorAction Stop).Source
-        $PowershellPath = Join-Path $Env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $Command = $WingetPath + ' install -e --id ' + $Id + ' --silent --accept-package-agreements --accept-source-agreements'
-        $Base64Command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
-        $Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $Base64Command
-        
-        try {
-            $Process = Start-Process -FilePath $PowershellPath -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
-            # Accept multiple exit codes as success:
-            # 0 = Success
-            # -1978335189 (0x8A15002B) = No newer package versions available
-            # 43 (0x2B) = No newer package versions available (alternative exit code)
-            # 1 = General success in some winget versions/contexts
-            if ($Process.ExitCode -ne 0 -and $Process.ExitCode -ne -1978335189 -and $Process.ExitCode -ne 43 -and $Process.ExitCode -ne 1) {
-                Write-SetupLog -Msg "Non-elevated winget install failed for $Id with exit code $($Process.ExitCode)" -Type 'WARN'
+        foreach ($PackageId in $PackagesToInstall) {
+            if ($InstalledPackageIds.ContainsKey($PackageId)) {
+                Write-SetupLog -Msg "Skipping already installed package $PackageId"
+                continue
             }
-        } catch {
-            $ErrorMsg = $_.Exception.Message
-            Write-SetupLog -Msg ("Failed to start non-elevated winget install for {0}: {1}" -f $Id, $ErrorMsg) -Type 'WARN'
-        }
-    }
-
-    function Install-SetupPackage {
-        [CmdletBinding()]
-        param (
-            [Parameter(Mandatory)]
-            [string]$Id
-        )
-        # Check already done in caller using pre-fetched installed packages list
-        Write-SetupLog -Msg "Installing $Id"
-        
-        # Retry logic for winget installations
-        # Note: Exit code -1978335189 means "No available upgrade found" or "No newer package versions"
-        # which is effectively a success condition (package is already installed)
-        $MaxRetries = 3
-        $RetryCount = 0
-        $LastExitCode = -1
-        
-        while ($RetryCount -lt $MaxRetries) {
-            $ExitCode = Invoke-WingetInstallWithKeepAlive -Id $Id
-            $LastExitCode = $ExitCode
-            
-            # 0 = success
-            # -1978335189 = No upgrade available (package already installed/up-to-date) - treat as success
-            if ($ExitCode -eq 0 -or $ExitCode -eq -1978335189) {
-                Write-SetupLog -Msg "Package $Id installed or already up-to-date"
-                return
-            }
-            
-            # Retry on specific transient errors (winget error codes)
-            # -1978335146 and -1978335212 are known transient errors that may resolve on retry
-            if ($ExitCode -eq -1978335146 -or $ExitCode -eq -1978335212) {
-                $RetryCount++
-                Write-SetupLog -Msg "Winget failed for $Id with exit code $ExitCode, retry $RetryCount/$MaxRetries..." -Type 'WARN'
-                Start-Sleep -Seconds 10
-                
-                # Check if package was installed during retry
-                $Installed = $Null | & winget list --exact --id $Id `
-                    --accept-source-agreements --disable-interactivity 2>&1 |`
-                    Out-String
-                if ($Installed -match '(?im)\b$([regex]::Escape($Id))\b') {
-                    Write-SetupLog -Msg "Package $Id installed successfully on retry"
-                    return
-                }
+            if ($PackageId -eq 'Spotify.Spotify') {
+                Install-SpotifyNonElevated
             } else {
-                # Non-retryable error
-                break
+                Install-SetupPackage -Id $PackageId
             }
         }
-        
-        if ($LastExitCode -ne 0 -and $LastExitCode -ne -1978335189) {
-            Write-SetupLog -Msg "Winget failed for $Id with exit code $LastExitCode after $MaxRetries retries" -Type 'WARN'
-            # Don't throw - allow script to continue with other packages
+    } finally {
+        Remove-Item $PackageList -Force -ErrorAction SilentlyContinue
+    }
+}
+
+#endregion
+
+#region MSYS2 and dotfiles
+
+function Invoke-Msys2Setup {
+    <#
+    .SYNOPSIS
+        Runs msys2_setup.ps1 and fails the step when it exits non-zero.
+    .DESCRIPTION
+        Output is captured to scripts\msys2_setup_from_main.log for diagnosis.
+    .EXAMPLE
+        Invoke-Msys2Setup
+    #>
+    [CmdletBinding()]
+    param ()
+    $Msys2SetupScript = Resolve-CompanionScript -Name 'msys2_setup.ps1'
+    if (-not $Msys2SetupScript) {
+        Write-SetupLog -Msg 'MSYS2 setup script not found, skipping developer environment configuration' -Type 'WARN'
+        return
+    }
+
+    Write-SetupLog -Msg 'Invoking MSYS2 setup script...'
+    $Msys2Log = Join-Path $Script:ScriptsPath 'msys2_setup_from_main.log'
+    $Process = Start-Process -FilePath 'pwsh' `
+        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$Msys2SetupScript`"" `
+        -Wait -PassThru -RedirectStandardOutput $Msys2Log -RedirectStandardError $Msys2Log -NoNewWindow
+
+    if ($Process.ExitCode -ne 0) {
+        Write-SetupLog -Msg "MSYS2 setup script failed with exit code $($Process.ExitCode)" -Type 'ERROR'
+        if (Test-Path $Msys2Log) {
+            $ErrorContent = Get-Content $Msys2Log -Tail 20
+            Write-SetupLog -Msg "MSYS2 setup last 20 lines of output: $($ErrorContent -join '; ')" -Type 'ERROR'
+        }
+        throw 'MSYS2 setup failed'
+    }
+
+    Write-SetupLog -Msg 'MSYS2 setup completed successfully' -Type 'SUCCESS'
+    Remove-Item $Msys2Log -Force -ErrorAction SilentlyContinue
+}
+
+function Install-Vimrc {
+    <#
+    .SYNOPSIS
+        Downloads .vimrc from the dotfiles repository when missing.
+    .EXAMPLE
+        Install-Vimrc
+    #>
+    [CmdletBinding()]
+    param ()
+    $VimrcSource = Join-Path $Script:BasePath '.vimrc'
+    $VimrcUrl = 'https://raw.githubusercontent.com/almostlight/dotfiles/main/home/headless/rc/.vimrc'
+
+    if (Test-Path $VimrcSource) {
+        Write-SetupLog -Msg "vimrc already exists at $VimrcSource"
+    } else {
+        Write-SetupLog -Msg 'Downloading .vimrc from dotfiles...'
+        Get-File -Url $VimrcUrl -Out $VimrcSource -WorkPath $Script:WorkPath
+        Write-SetupLog -Msg "Downloaded .vimrc to $VimrcSource" -Type 'SUCCESS'
+    }
+}
+
+#endregion
+
+#region PowerToys and WSL
+
+function Set-PowerToysConfiguration {
+    <#
+    .SYNOPSIS
+        Enables/disables PowerToys modules and sets the PowerLauncher hotkey.
+    .DESCRIPTION
+        Stops PowerToys, toggles modules via PowerToys.Settings.CLI.exe,
+        writes Alt+Space as the PowerLauncher hotkey, then restarts PowerToys.
+    .EXAMPLE
+        Set-PowerToysConfiguration
+    #>
+    [CmdletBinding()]
+    param ()
+    $PowerToysCli = Join-Path $Env:LOCALAPPDATA 'PowerToys\bin\PowerToys.Settings.CLI.exe'
+    $PowerToysExe = Join-Path $Env:LOCALAPPDATA 'PowerToys\PowerToys.exe'
+
+    if (-not (Test-Path $PowerToysCli)) {
+        Write-SetupLog -Msg "PowerToys CLI not found at $PowerToysCli, skipping PowerToys configuration" -Type 'WARN'
+        return
+    }
+
+    $PowerToysRunning = @(Get-Process -Name 'PowerToys' -ErrorAction SilentlyContinue)
+    if ($PowerToysRunning) {
+        Write-SetupLog -Msg 'Stopping PowerToys to configure modules...'
+        foreach ($Process in $PowerToysRunning) {
+            Stop-Process -Id $Process.Id -Force -ErrorAction Stop
+        }
+        Start-Sleep -Seconds 3
+    }
+
+    Write-SetupLog -Msg 'Configuring PowerToys modules...'
+    foreach ($Module in @('PowerLauncher', 'AutoHideCursor', 'PowerAccent', 'PowerPreview', 'RegistryPreview')) {
+        & $PowerToysCli enable $Module
+        if ($LASTEXITCODE -ne 0) {
+            throw "PowerToys failed to enable $Module with exit code $LASTEXITCODE"
         }
     }
+    foreach ($Module in @('FancyZones', 'Workspaces', 'AltWindowCycle')) {
+        & $PowerToysCli disable $Module
+        if ($LASTEXITCODE -ne 0) {
+            throw "PowerToys failed to disable $Module with exit code $LASTEXITCODE"
+        }
+    }
+
+    Write-SetupLog -Msg 'Setting PowerLauncher hotkey to Alt+Space...'
+    $SettingsConfigured = $False
+    $SettingsPath = Join-Path $Env:LOCALAPPDATA 'Microsoft\PowerToys\PowerToys Run\settings.json'
+    if (Test-Path $SettingsPath) {
+        $CurrentSettings = Get-Content $SettingsPath -Raw | ConvertFrom-Json
+        if (-not $CurrentSettings.Properties) {
+            $CurrentSettings | Add-Member -MemberType NoteProperty -Name Properties -Value ([pscustomobject]@{})
+        }
+        $CurrentSettings.Properties.open_powerlauncher = @{ win=$False; ctrl=$False; alt=$True; shift=$False; code=32; key='' }
+        $CurrentSettings | ConvertTo-Json -Depth 10 | Set-Content $SettingsPath -Encoding utf8
+        $SettingsConfigured = $True
+    }
+    $SettingsPath2 = Join-Path $Env:LOCALAPPDATA 'Microsoft\PowerToys\PowerToys.Run\settings.json'
+    if (Test-Path $SettingsPath2) {
+        $CurrentSettings = Get-Content $SettingsPath2 -Raw | ConvertFrom-Json
+        $CurrentSettings.hotkey = @{ win=$False; ctrl=$False; alt=$True; shift=$False; code=32 }
+        $CurrentSettings.enabled = $True
+        $CurrentSettings | ConvertTo-Json -Depth 10 | Set-Content $SettingsPath2 -Encoding utf8
+        $SettingsConfigured = $True
+    }
+    if (-not $SettingsConfigured) {
+        throw 'PowerLauncher settings file was not found'
+    }
+
+    Write-SetupLog -Msg 'Restarting PowerToys...'
+    if (-not (Test-Path $PowerToysExe -PathType Leaf)) {
+        throw "PowerToys executable was not found: $PowerToysExe"
+    }
+    Start-Process $PowerToysExe -ErrorAction Stop | Out-Null
+    Start-Sleep -Seconds 5
+    if (-not (Get-Process -Name 'PowerToys' -ErrorAction SilentlyContinue)) {
+        throw 'PowerToys did not start after configuration'
+    }
+
+    Write-SetupLog -Msg 'PowerToys configuration complete'
+}
+
+function Install-FedoraWsl {
+    <#
+    .SYNOPSIS
+        Installs Fedora on WSL when requested and not already present.
+    .PARAMETER Install
+        Whether Fedora WSL installation was requested.
+    .EXAMPLE
+        Install-FedoraWsl -Install
+    #>
+    [CmdletBinding()]
+    param (
+        [switch]$Install
+    )
+    if (-not $Install) {
+        Write-SetupLog -Msg 'Skipping Fedora WSL installation'
+        return
+    }
+    Write-SetupLog -Msg 'Installing Fedora on WSL'
+
+    if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) {
+        Write-SetupLog -Msg 'WSL is not installed. Please install WSL first.' -Type 'WARN'
+        return
+    }
+
+    $Distros = (wsl --list --quiet 2>$Null) -join '' -replace '\x00', ''
+    if ($Distros -match 'Fedora') {
+        Write-SetupLog -Msg 'Fedora is already installed on WSL'
+        return
+    }
+
+    Write-SetupLog -Msg 'Downloading and installing Fedora via WSL...'
+    wsl --install -d Fedora
+    if ($LASTEXITCODE -ne 0) {
+        throw "Fedora WSL installation failed with exit code $LASTEXITCODE"
+    }
+    Write-SetupLog -Msg 'Fedora installed on WSL successfully'
+}
+
+#endregion
+
+#region Home configuration and startup
+
+function Get-SetupRepository {
+    <#
+    .SYNOPSIS
+        Returns the local clone of the WindowsSetup repository, cloning if missing.
+    .EXAMPLE
+        $RepoDir = Get-SetupRepository
+    #>
+    [CmdletBinding()]
+    param ()
+    $RepoDir = Join-Path $Script:BasePath '.almostlight-windows-setup'
+
+    if (-not (Test-Path $RepoDir)) {
+        if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+            throw 'Git is required to clone the WindowsSetup repository'
+        }
+        Write-SetupLog -Msg 'Cloning repository with git'
+        & git clone https://github.com/almostlight/WindowsSetup.git $RepoDir --depth 1
+        if ($LASTEXITCODE -ne 0) {
+            throw "Git clone failed with exit code $LASTEXITCODE"
+        }
+        Write-SetupLog -Msg "Repository cloned to $RepoDir"
+    } else {
+        Write-SetupLog -Msg "Repository already exists at $RepoDir"
+    }
+    return $RepoDir
+}
+
+function Copy-HomeConfigFiles {
+    <#
+    .SYNOPSIS
+        Deploys home config files from the repository clone as symlinks.
+    .DESCRIPTION
+        The startup script staged in %TEMP% by the elevated relaunch takes
+        precedence over the repository copy.
+    .PARAMETER RepoHomeDir
+        Path to the 'Windows\home' directory in the repository clone.
+    .EXAMPLE
+        Copy-HomeConfigFiles -RepoHomeDir $RepoHomeDir
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$RepoHomeDir
+    )
+    $ConfigFiles = @{
+        'komorebi.json' = 'komorebi.json'
+        'komorebi.bar.json' = 'komorebi.bar.json'
+        'komorebi.bar.1.json' = 'komorebi.bar.1.json'
+        '.config\whkdrc' = '.config\whkdrc'
+        'scripts\autohotkey\loop_accept.ahk' = 'scripts\autohotkey\loop_accept.ahk'
+        'scripts\autohotkey\master.ahk' = 'scripts\autohotkey\master.ahk'
+        'scripts\windows-startup.ps1' = 'scripts\windows-startup.ps1'
+    }
+    $TempStartupScript = Join-Path $Env:TEMP 'windows-setup-startup.ps1'
+
+    foreach ($RelativePath in $ConfigFiles.Keys) {
+        $SourceFile = Join-Path $RepoHomeDir $RelativePath
+        $Target = Join-Path $Script:BasePath $ConfigFiles[$RelativePath]
+
+        New-Item -ItemType Directory -Force -Path (Split-Path $Target) | Out-Null
+
+        if ($RelativePath -eq 'scripts\windows-startup.ps1' -and
+            (Test-Path $TempStartupScript -PathType Leaf)) {
+            $TargetItem = Get-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue
+            if ($TargetItem) {
+                Remove-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue
+            }
+            Copy-Item $TempStartupScript $Target -Force -ErrorAction SilentlyContinue
+            if (Test-Path $Target -PathType Leaf) {
+                Write-SetupLog -Msg "Copied startup script to $Target"
+            }
+        } elseif (Test-Path $SourceFile -PathType Leaf) {
+            try {
+                Set-SymbolicLink -Source $SourceFile -Target $Target
+            } catch {
+                Write-SetupLog -Msg ('Failed to create symlink for {0} -> {1}: {2}' -f $SourceFile, $Target, $_.Exception.Message) -Type 'WARN'
+            }
+        } else {
+            Write-SetupLog -Msg "Source file not found, skipping: $SourceFile" -Type 'WARN'
+        }
+    }
+}
+
+function Set-DefaultWallpaper {
+    <#
+    .SYNOPSIS
+        Sets the desktop and lock screen wallpaper from the repository.
+    .PARAMETER RepositoryPath
+        Path to the 'Windows' directory in the repository clone.
+    .EXAMPLE
+        Set-DefaultWallpaper -RepositoryPath "$RepoDir\Windows"
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$RepositoryPath
+    )
+    $SourceWallpaper = Join-Path $RepositoryPath 'home\.config\default.png'
+    if (-not (Test-Path $SourceWallpaper -PathType Leaf)) {
+        throw "Wallpaper file was not found: $SourceWallpaper"
+    }
+
+    $ConfigDir = Join-Path $Script:BasePath '.config'
+    New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+    $TargetWallpaper = Join-Path $ConfigDir 'default.png'
+    Set-SymbolicLink -Source $SourceWallpaper -Target $TargetWallpaper
+    if (-not [WindowsSetup.ConsoleNative]::SystemParametersInfo(20, 0, $TargetWallpaper, 3)) {
+        $ErrorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw "Could not set wallpaper. Windows error code: $ErrorCode"
+    }
+    Write-SetupLog -Msg "Set desktop wallpaper to $TargetWallpaper"
+
+    $SourceLockScreen = Join-Path $RepositoryPath 'home\.config\default_lock.png'
+    if (-not (Test-Path $SourceLockScreen -PathType Leaf)) {
+        Write-SetupLog -Msg "Lock screen image was not found: $SourceLockScreen, skipping lock screen configuration" -Type 'WARN'
+        return
+    }
+
+    $TargetLockScreen = Join-Path $ConfigDir 'default_lock.png'
+    try {
+        Set-SymbolicLink -Source $SourceLockScreen -Target $TargetLockScreen
+    } catch {
+        Write-SetupLog -Msg "Failed to create lock screen symlink: $($_.Exception.Message)" -Type 'WARN'
+    }
+
+    try {
+        $PersonalizationPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP'
+        New-Item -Path $PersonalizationPath -Force -ErrorAction SilentlyContinue | Out-Null
+        New-ItemProperty -Path $PersonalizationPath -Name 'LockScreenImagePath' -Value $TargetLockScreen -PropertyType String -Force -ErrorAction SilentlyContinue | Out-Null
+        New-ItemProperty -Path $PersonalizationPath -Name 'LockScreenImageUrl' -Value $TargetLockScreen -PropertyType String -Force -ErrorAction SilentlyContinue | Out-Null
+        New-ItemProperty -Path $PersonalizationPath -Name 'LockScreenImageStatus' -Value 1 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+        Write-SetupLog -Msg "Set lock screen image to $TargetLockScreen"
+    } catch {
+        Write-SetupLog -Msg "Failed to set lock screen registry values: $($_.Exception.Message)" -Type 'WARN'
+    }
+}
+
+function Register-LogonScheduledTasks {
+    <#
+    .SYNOPSIS
+        Registers the logon scheduled tasks for the startup script and Komorebi watchdog.
+    .PARAMETER StartupScript
+        Path to the deployed scripts\windows-startup.ps1.
+    .EXAMPLE
+        Register-LogonScheduledTasks -StartupScript $StartupScript
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$StartupScript
+    )
+    $PowerShellPath = Join-Path $Env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $TaskPrincipal = New-ScheduledTaskPrincipal `
+        -UserId "$Env:USERDOMAIN\$Env:USERNAME" `
+        -LogonType Interactive `
+        -RunLevel Highest
+    $TaskTrigger = New-ScheduledTaskTrigger -AtLogOn -User "$Env:USERDOMAIN\$Env:USERNAME"
+
+    $StartupTaskName = 'Graphical Environment Startup'
+    $TaskAction = New-ScheduledTaskAction `
+        -Execute $PowerShellPath `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartupScript`""
+    $TaskSettings = New-ScheduledTaskSettingsSet `
+        -Priority 0 `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries
+    Register-ScheduledTask `
+        -TaskName $StartupTaskName `
+        -Action $TaskAction `
+        -Trigger $TaskTrigger `
+        -Principal $TaskPrincipal `
+        -Settings $TaskSettings `
+        -Force | Out-Null
+    Write-SetupLog -Msg 'Configured scheduled startup task'
+
+    $WatchdogTaskName = 'Komorebi Process Watchdog'
+    $WatchdogAction = New-ScheduledTaskAction `
+        -Execute $PowerShellPath `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartupScript`" -BarWatchdog"
+    $WatchdogTrigger = New-ScheduledTaskTrigger -AtLogOn -User "$Env:USERDOMAIN\$Env:USERNAME"
+    $WatchdogSettings = New-ScheduledTaskSettingsSet `
+        -RestartCount 999 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -StartWhenAvailable `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries
+    Register-ScheduledTask `
+        -TaskName $WatchdogTaskName `
+        -Action $WatchdogAction `
+        -Trigger $WatchdogTrigger `
+        -Principal $TaskPrincipal `
+        -Settings $WatchdogSettings `
+        -Force | Out-Null
+    Start-ScheduledTask -TaskName $WatchdogTaskName
+    Write-SetupLog -Msg 'Configured Komorebi process watchdog task'
+}
+
+function Add-StartupFolderShortcuts {
+    <#
+    .SYNOPSIS
+        Creates .config shortcuts to the local and global Startup folders.
+    .EXAMPLE
+        Add-StartupFolderShortcuts
+    #>
+    [CmdletBinding()]
+    param ()
+    $Shell = New-Object -ComObject WScript.Shell
+    $ConfigDir = Join-Path $Script:BasePath '.config'
+
+    $LocalStartupShortcut = $Shell.CreateShortcut((Join-Path $ConfigDir 'startup-local.lnk'))
+    $LocalStartupShortcut.TargetPath = "$Env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
+    $LocalStartupShortcut.Save()
+
+    $GlobalStartupShortcut = $Shell.CreateShortcut((Join-Path $ConfigDir 'startup-global.lnk'))
+    $GlobalStartupShortcut.TargetPath = Join-Path $Env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Startup'
+    $GlobalStartupShortcut.Save()
+
+    Write-SetupLog -Msg 'Created shortcuts to local and global startup folders in .config'
+}
+
+function Deploy-HomeConfiguration {
+    <#
+    .SYNOPSIS
+        Deploys home config, wallpaper, startup tasks, and Quick Access pin.
+    .DESCRIPTION
+        Clones the WindowsSetup repository when missing, symlinks the home
+        config files, sets wallpapers, links .vimrc for VS Code, pins the home
+        folder to Quick Access, removes the legacy startup shortcut, and
+        registers the logon scheduled tasks.
+    .EXAMPLE
+        Deploy-HomeConfiguration
+    #>
+    [CmdletBinding()]
+    param ()
+    $RepoDir = Get-SetupRepository
+    $RepoHomeDir = Join-Path $RepoDir 'Windows\home'
+
+    Copy-HomeConfigFiles -RepoHomeDir $RepoHomeDir
+    Set-DefaultWallpaper -RepositoryPath (Join-Path $RepoDir 'Windows')
+
+    $SourceVimrc = Join-Path $Script:BasePath '.vimrc'
+    $TargetVimrc = Join-Path $Env:LOCALAPPDATA 'Microsoft VS Code\.vimrc'
+    if (Test-Path $SourceVimrc) {
+        Set-SymbolicLink -Source $SourceVimrc -Target $TargetVimrc
+        Write-SetupLog -Msg "Created symlink from $SourceVimrc to $TargetVimrc" -Type 'SUCCESS'
+    } else {
+        Write-SetupLog -Msg "Source .vimrc not found at $SourceVimrc, skipping symlink" -Type 'WARN'
+    }
+
+    $StartupScript = Join-Path $Script:BasePath 'scripts\windows-startup.ps1'
+    if (-not (Test-Path $StartupScript -PathType Leaf)) {
+        throw "Startup script was not deployed: $StartupScript"
+    }
+
+    $ShellApplication = New-Object -ComObject Shell.Application
+    $HomeFolder = $ShellApplication.Namespace($Script:BasePath)
+    if (-not $HomeFolder) {
+        throw "Could not access the user home folder: $($Script:BasePath)"
+    }
+    $HomeFolder.Self.InvokeVerb('pintohome')
+    Write-SetupLog -Msg 'Pinned the user home folder to Quick Access'
+
+    $StartupFolder = Join-Path $Env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Startup'
+    Remove-Item (Join-Path $StartupFolder '01-startup.lnk') -Force -ErrorAction SilentlyContinue
+
+    Register-LogonScheduledTasks -StartupScript $StartupScript
+    Add-StartupFolderShortcuts
+}
+
+#endregion
+
+#region System and desktop settings
+
+function Enable-RemoteDesktop {
+    <#
+    .SYNOPSIS
+        Enables RDP and the Remote Desktop firewall rule group.
+    .EXAMPLE
+        Enable-RemoteDesktop
+    #>
+    [CmdletBinding()]
+    param ()
+    Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+        -Name 'fDenyTSConnections' -Value 0
+    Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+}
+
+function Set-DesktopUiSettings {
+    <#
+    .SYNOPSIS
+        Applies dark theme, minimal taskbar, legacy context menu, and related UI settings.
+    .DESCRIPTION
+        Sets Personalize/Explorer/Accent/Input Method registry values and
+        broadcasts the theme change so it applies immediately.
+    .EXAMPLE
+        Set-DesktopUiSettings
+    #>
+    [CmdletBinding()]
+    param ()
+    $PersonalizePath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    if (-not (Test-Path $PersonalizePath)) {
+        New-Item $PersonalizePath -ErrorAction SilentlyContinue | Out-Null
+    }
+    Set-RegistryValue -Path $PersonalizePath -Name 'AppsUseLightTheme' -Value 0 -Type DWord
+    Set-RegistryValue -Path $PersonalizePath -Name 'SystemUsesLightTheme' -Value 0 -Type DWord
+    Set-RegistryValue -Path $PersonalizePath -Name 'EnableTransparency' -Value 0 -Type DWord
+
+    # Broadcast theme change to apply dark mode immediately
+    $Null = Start-Process -FilePath 'rundll32.exe' -ArgumentList 'user32.dll,UpdatePerUserSystemParameters' -WindowStyle Hidden -Wait
+    $Null = Start-Process -FilePath 'rundll32.exe' -ArgumentList 'user32.dll,SendMessageTimeoutA 0xFFFF 0x001A 0 0 SMTO_ABORTIFHUNG 5000' -WindowStyle Hidden -Wait
+
+    $AdvancedPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    if (-not (Test-Path $AdvancedPath)) {
+        New-Item $AdvancedPath -ErrorAction SilentlyContinue | Out-Null
+    }
+    @{
+        TaskbarAl = 0
+        TaskbarSi = 0
+        SearchboxTaskbarMode = 0
+        TaskbarSearchMode = 0
+        ShowTaskViewButton = 0
+        ShowCopilotButton = 0
+    }.GetEnumerator() | ForEach-Object {
+        Set-RegistryValue -Path $AdvancedPath -Name $_.Key -Value $_.Value -Type DWord
+    }
+
+    $TaskbarDeveloperSettingsPath = Join-Path $AdvancedPath 'TaskbarDeveloperSettings'
+    New-Item -Path $TaskbarDeveloperSettingsPath -Force -ErrorAction SilentlyContinue | Out-Null
+    Set-RegistryValue -Path $TaskbarDeveloperSettingsPath -Name 'TaskbarEndTask' -Value 1 -Type DWord
+
+    $LegacyContextMenuPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
+    New-Item -Path $LegacyContextMenuPath -Force -ErrorAction SilentlyContinue | Out-Null
+    Set-RegistryValue -Path $LegacyContextMenuPath -Name '(default)' -Value '' -Type String
+
+    Set-RegistryValue -Path 'HKCU:\Control Panel\Desktop' -Name 'WindowArrangementActive' -Value 0 -Type DWord
+    Set-RegistryValue -Path $AdvancedPath -Name 'EnableSnapAssist' -Value 0 -Type DWord
+
+    $AccentPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent'
+    if (-not (Test-Path $AccentPath)) {
+        New-Item $AccentPath -ErrorAction SilentlyContinue | Out-Null
+    }
+    Set-RegistryValue -Path $AccentPath -Name 'AccentColorMenu' -Value 0xFF24AEDF -Type DWord
+    Set-RegistryValue -Path $PersonalizePath -Name 'ColorPrevalence' -Value 0 -Type DWord
+
+    $InputMethodPath = 'HKCU:\Control Panel\Input Method'
+    if (-not (Test-Path $InputMethodPath)) {
+        New-Item $InputMethodPath -ErrorAction SilentlyContinue | Out-Null
+    }
+    Set-RegistryValue -Path $InputMethodPath -Name 'ShowStatus' -Value 2 -Type DWord
+
+    Write-SetupLog -Msg 'Configured taskbar settings, hid optional taskbar controls and input indicator, enabled End Task, and restored the legacy context menu'
+}
+
+function Clear-TaskbarPins {
+    <#
+    .SYNOPSIS
+        Removes all pinned taskbar items and restarts Explorer.
+    .EXAMPLE
+        Clear-TaskbarPins
+    #>
+    [CmdletBinding()]
+    param ()
+    $TaskbandPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband'
+    $Taskband = Get-ItemProperty -Path $TaskbandPath -ErrorAction SilentlyContinue
+    $HadPins = $Null -ne $Taskband
+    if ($HadPins) {
+        $PropertyNames = $Taskband.PSObject.Properties.Name
+        $HadPins = ($PropertyNames -contains 'Favorites') -or
+            ($PropertyNames -contains 'FavoritesResolve')
+    }
+
+    Remove-ItemProperty -Path $TaskbandPath -Name @('Favorites', 'FavoritesResolve') -ErrorAction SilentlyContinue
+    Restart-ExplorerShell
+
+    if ($HadPins) {
+        Write-SetupLog -Msg 'Removed all pinned taskbar items and restarted Explorer'
+    } else {
+        Write-SetupLog -Msg 'No pinned taskbar items found; restarted Explorer to apply taskbar settings'
+    }
+}
+
+function Set-PolishKeyboardLayout {
+    <#
+    .SYNOPSIS
+        Configures pl-PL with the Polish (programmer) keyboard layout.
+    .EXAMPLE
+        Set-PolishKeyboardLayout
+    #>
+    [CmdletBinding()]
+    param ()
+    $Lang = New-WinUserLanguageList pl-PL
+    $Lang[0].InputMethodTips.Clear()
+    $Lang[0].InputMethodTips.Add('0415:00000415')
+    Set-WinUserLanguageList $Lang -Force
+    Write-SetupLog -Msg 'Polish language and keyboard layout configured successfully'
+}
+
+function Remove-BloatwareApps {
+    <#
+    .SYNOPSIS
+        Removes consumer/bloat AppX packages for all users.
+    .DESCRIPTION
+        Also removes OneDrive from the Explorer navigation pane.
+    .EXAMPLE
+        Remove-BloatwareApps
+    #>
+    [CmdletBinding()]
+    param ()
+    $Apps = @(
+        'Microsoft.XboxApp', 'Microsoft.XboxGamingOverlay', 'Microsoft.XboxGameOverlay',
+        'Microsoft.XboxSpeechToTextOverlay', 'Microsoft.GamingApp', 'Microsoft.ZuneMusic',
+        'Microsoft.ZuneVideo', 'Microsoft.BingNews', 'Microsoft.BingWeather', 'Microsoft.GetHelp',
+        'Microsoft.Getstarted', 'Microsoft.MicrosoftOfficeHub', 'Microsoft.People',
+        'Microsoft.PowerAutomateDesktop', 'Microsoft.Todos', 'Microsoft.WindowsFeedbackHub',
+        'MicrosoftTeams', 'Microsoft.SkypeApp'
+    )
+
+    foreach ($App in $Apps) {
+        Get-AppxPackage -Name $App -AllUsers | Remove-AppxPackage -ErrorAction SilentlyContinue
+    }
+
+    Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\Shell' -Name 'OneDrive' -ErrorAction SilentlyContinue
+}
+
+function Disable-TelemetryScheduledTasks {
+    <#
+    .SYNOPSIS
+        Disables selected Windows telemetry and CEIP scheduled tasks.
+    .DESCRIPTION
+        Tasks are kept and can be re-enabled; only their state is changed.
+    .EXAMPLE
+        Disable-TelemetryScheduledTasks
+    #>
+    [CmdletBinding()]
+    param ()
+    $TasksToDisable = @(
+        @{ Path = '\Microsoft\Windows\Application Experience\'; Name = 'Microsoft Compatibility Appraiser' }
+        @{ Path = '\Microsoft\Windows\Application Experience\'; Name = 'ProgramDataUpdater' }
+        @{ Path = '\Microsoft\Windows\Customer Experience Improvement Program\'; Name = 'Consolidator' }
+        @{ Path = '\Microsoft\Windows\Customer Experience Improvement Program\'; Name = 'KernelCeipTask' }
+        @{ Path = '\Microsoft\Windows\Customer Experience Improvement Program\'; Name = 'UsbCeip' }
+        @{ Path = '\Microsoft\Windows\Feedback\Siuf\'; Name = 'DmClient' }
+        @{ Path = '\Microsoft\Windows\Feedback\Siuf\'; Name = 'DmClientOnScenarioDownload' }
+    )
+
+    foreach ($TaskDefinition in $TasksToDisable) {
+        $Task = Get-ScheduledTask `
+            -TaskPath $TaskDefinition.Path `
+            -TaskName $TaskDefinition.Name `
+            -ErrorAction SilentlyContinue
+        if (-not $Task) {
+            Write-SetupLog -Msg "Scheduled task not present, skipping: $($TaskDefinition.Path)$($TaskDefinition.Name)"
+            continue
+        }
+        if ($Task.State -eq 'Disabled') {
+            Write-SetupLog -Msg "Scheduled task already disabled: $($TaskDefinition.Path)$($TaskDefinition.Name)"
+            continue
+        }
+        Disable-ScheduledTask `
+            -TaskPath $TaskDefinition.Path `
+            -TaskName $TaskDefinition.Name `
+            -ErrorAction Stop | Out-Null
+        Write-SetupLog -Msg "Disabled scheduled task: $($TaskDefinition.Path)$($TaskDefinition.Name)"
+    }
+}
+
+#endregion
+#region Autostart removal
+
+function Remove-AutostartRegistryEntries {
+    <#
+    .SYNOPSIS
+        Removes matching Run/RunOnce entries (per-user, per-machine, 32-bit view).
+    .PARAMETER Pattern
+        Regex matching app names/command lines to remove.
+    .EXAMPLE
+        Remove-AutostartRegistryEntries -Pattern $Pattern
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Pattern
+    )
+    $RunKeyPaths = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
+    )
+    foreach ($KeyPath in $RunKeyPaths) {
+        if (-not (Test-Path -Path $KeyPath)) { continue }
+        $Key = Get-Item -Path $KeyPath
+        foreach ($ValueName in @($Key.GetValueNames())) {
+            if ([String]::IsNullOrEmpty($ValueName)) { continue }
+            $ValueText = [String]$Key.GetValue($ValueName)
+            if ($ValueName -match $Pattern -or $ValueText -match $Pattern) {
+                try {
+                    Remove-ItemProperty -Path $KeyPath -Name $ValueName -Force -ErrorAction Stop
+                    Write-SetupLog -Msg "Removed autostart registry entry '$ValueName' from $KeyPath"
+                } catch {
+                    Write-SetupLog -Msg "Could not remove autostart registry entry '$ValueName' from ${KeyPath}: $($_.Exception.Message)" -Type 'WARN'
+                }
+            }
+        }
+    }
+}
+
+function Disable-StartupApprovedEntries {
+    <#
+    .SYNOPSIS
+        Marks matching StartupApproved entries as disabled (0x03).
+    .DESCRIPTION
+        Prevents apps from silently re-enabling their autostart entries.
+    .PARAMETER Pattern
+        Regex matching entry names to disable.
+    .EXAMPLE
+        Disable-StartupApprovedEntries -Pattern $Pattern
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Pattern
+    )
+    $StartupApprovedPaths = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'
+    )
+    foreach ($ApprovedPath in $StartupApprovedPaths) {
+        if (-not (Test-Path -Path $ApprovedPath)) { continue }
+        $ApprovedKey = Get-Item -Path $ApprovedPath
+        foreach ($ValueName in @($ApprovedKey.GetValueNames())) {
+            if ($ValueName -notmatch $Pattern) { continue }
+            $Bytes = [byte[]]$ApprovedKey.GetValue($ValueName)
+            if ($Bytes.Length -eq 0 -or $Bytes[0] -eq 0x03) { continue }
+            $Bytes[0] = 0x03
+            Set-ItemProperty -Path $ApprovedPath -Name $ValueName -Value $Bytes -Type Binary -Force -ErrorAction SilentlyContinue
+            Write-SetupLog -Msg "Marked StartupApproved entry '$ValueName' as disabled in $ApprovedPath"
+        }
+    }
+}
+
+function Remove-StartupFolderItems {
+    <#
+    .SYNOPSIS
+        Deletes matching items from the per-user and all-users Startup folders.
+    .DESCRIPTION
+        Matches both the file name and the shortcut target.
+    .PARAMETER Pattern
+        Regex matching app names/targets to remove.
+    .EXAMPLE
+        Remove-StartupFolderItems -Pattern $Pattern
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Pattern
+    )
+    $StartupFolders = @(
+        (Join-Path $Env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'),
+        (Join-Path $Env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Startup')
+    )
+    $ShortcutShell = New-Object -ComObject WScript.Shell
+    foreach ($Folder in $StartupFolders) {
+        if (-not (Test-Path -Path $Folder)) { continue }
+        Get-ChildItem -Path $Folder -File -Force -ErrorAction SilentlyContinue |
+            Where-Object {
+                if ($_.Name -match $Pattern) { return $True }
+                try {
+                    $Target = $ShortcutShell.CreateShortcut($_.FullName).TargetPath
+                    return $Target -match $Pattern
+                } catch {
+                    return $False
+                }
+            } |
+            ForEach-Object {
+                $Item = $_
+                try {
+                    Remove-Item -Path $Item.FullName -Force -ErrorAction Stop
+                    Write-SetupLog -Msg "Removed startup item '$($Item.Name)' from $Folder"
+                } catch {
+                    Write-SetupLog -Msg "Could not remove startup item '$($Item.Name)' from ${Folder}: $($_.Exception.Message)" -Type 'WARN'
+                }
+            }
+    }
+}
+
+function Disable-AppLogonTasks {
+    <#
+    .SYNOPSIS
+        Disables scheduled tasks with a logon trigger that launch matching apps.
+    .PARAMETER Pattern
+        Regex matching task names, paths, or action command lines.
+    .EXAMPLE
+        Disable-AppLogonTasks -Pattern $Pattern
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Pattern
+    )
+    Get-ScheduledTask -ErrorAction SilentlyContinue |
+        Where-Object {
+            $Task = $_
+            $HasLogonTrigger = @($Task.Triggers |
+                Where-Object { "$($_.TriggerType)" -eq 'Logon' }).Count -gt 0
+            if (-not $HasLogonTrigger) { return $False }
+            $ActionText = ($Task.Actions |
+                ForEach-Object { '{0} {1}' -f $_.Execute, $_.Arguments }) -join ' '
+            return ($Task.TaskName -match $Pattern) -or
+                ($Task.TaskPath -match $Pattern) -or
+                ($ActionText -match $Pattern)
+        } |
+        ForEach-Object {
+            if ($_.State -ne 'Disabled') {
+                Disable-ScheduledTask -TaskPath $_.TaskPath -TaskName $_.TaskName -ErrorAction SilentlyContinue | Out-Null
+                Write-SetupLog -Msg "Disabled logon scheduled task '$($_.TaskPath)$($_.TaskName)'"
+            } else {
+                Write-SetupLog -Msg "Logon scheduled task already disabled: $($_.TaskPath)$($_.TaskName)"
+            }
+        }
+}
+
+function Set-DiscordOpenOnStartupDisabled {
+    <#
+    .SYNOPSIS
+        Sets OPEN_ON_STARTUP=false in Discord's settings.json.
+    .DESCRIPTION
+        Discord re-adds its Run entry on launch unless its own setting is off.
+    .EXAMPLE
+        Set-DiscordOpenOnStartupDisabled
+    #>
+    [CmdletBinding()]
+    param ()
+    $DiscordSettingsPath = Join-Path $Env:APPDATA 'Discord\settings.json'
+    if (-not (Test-Path -Path $DiscordSettingsPath -PathType Leaf)) { return }
+    try {
+        $DiscordSettings = Get-Content -Path $DiscordSettingsPath -Raw | ConvertFrom-Json
+        if ($DiscordSettings.PSObject.Properties['OPEN_ON_STARTUP']) {
+            $DiscordSettings.OPEN_ON_STARTUP = $False
+        } else {
+            $DiscordSettings | Add-Member -MemberType NoteProperty -Name 'OPEN_ON_STARTUP' -Value $False
+        }
+        ($DiscordSettings | ConvertTo-Json -Depth 100) |
+            Set-Content -Path $DiscordSettingsPath -Encoding utf8
+        Write-SetupLog -Msg 'Set OPEN_ON_STARTUP=false in Discord settings.json'
+    } catch {
+        Write-SetupLog -Msg "Could not update Discord settings.json: $($_.Exception.Message)" -Type 'WARN'
+    }
+}
+
+function Disable-AppAutostart {
+    <#
+    .SYNOPSIS
+        Stops Discord, Teams, and other third-party apps from launching at login.
+    .DESCRIPTION
+        Removes matching Run/RunOnce registry entries, Startup folder items,
+        and logon-trigger scheduled tasks; disables matching StartupApproved
+        entries; and turns off Discord's own open-on-startup setting.
+    .EXAMPLE
+        Disable-AppAutostart
+    #>
+    [CmdletBinding()]
+    param ()
+    $Pattern = Get-AutostartPatternRegex
+    Remove-AutostartRegistryEntries -Pattern $Pattern
+    Disable-StartupApprovedEntries -Pattern $Pattern
+    Remove-StartupFolderItems -Pattern $Pattern
+    Disable-AppLogonTasks -Pattern $Pattern
+    Set-DiscordOpenOnStartupDisabled
+    Write-SetupLog -Msg 'Disabled autostart for Discord, Teams, and other third-party apps'
+}
+
+#endregion
+
+#region Startup and verification
+
+function Invoke-StartupAndRestartExplorer {
+    <#
+    .SYNOPSIS
+        Runs the deployed startup script and restarts Explorer hidden.
+    .EXAMPLE
+        Invoke-StartupAndRestartExplorer
+    #>
+    [CmdletBinding()]
+    param ()
+    & (Join-Path $Script:BasePath 'scripts\windows-startup.ps1')
+    Restart-ExplorerShell
+    Write-SetupLog -Msg 'Restarted Explorer shell without opening an Explorer window'
+}
+
+function Invoke-FinalVerification {
+    <#
+    .SYNOPSIS
+        Runs all post-setup verification checks and logs PASS/FAIL.
+    .DESCRIPTION
+        Any failed check marks $Script:HadErrors so the script exits with
+        code 1. In WhatIf mode only a WHATIF line is logged.
+    .EXAMPLE
+        Invoke-FinalVerification
+    #>
+    [CmdletBinding()]
+    param ()
+    Write-Phase -Name 'Verification'
+    if ($Script:WhatIf) {
+        Write-SetupLog -Msg 'Would verify registry, language, startup, autostart, and scheduled-task settings' -Type 'WHATIF'
+        return
+    }
+
+    $Pattern = Get-AutostartPatternRegex
+    $Checks = @(
+        @{
+            Name = 'Input method indicator hidden'
+            Test = {
+                try {
+                    $ShowStatus = Get-ItemPropertyValue 'HKCU:\Control Panel\Input Method' -Name 'ShowStatus' -ErrorAction Stop
+                    return $ShowStatus -eq 2
+                } catch {
+                    return $False
+                }
+            }
+        }
+        @{
+            Name = 'Taskbar controls hidden'
+            Test = {
+                try {
+                    $Advanced = Get-ItemProperty `
+                        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' `
+                        -ErrorAction Stop
+                    return ($Advanced.SearchboxTaskbarMode -eq 0) -and
+                        ($Advanced.TaskbarSearchMode -eq 0) -and
+                        ($Advanced.ShowTaskViewButton -eq 0) -and
+                        ($Advanced.ShowCopilotButton -eq 0)
+                } catch {
+                    return $False
+                }
+            }
+        }
+        @{
+            Name = 'Polish keyboard layout configured'
+            Test = {
+                try {
+                    $Polish = Get-WinUserLanguageList |
+                        Where-Object LanguageTag -eq 'pl-PL' |
+                        Select-Object -First 1
+                    if ($Polish -eq $Null) { return $False }
+                    return $Polish.InputMethodTips -contains '0415:00000415'
+                } catch {
+                    return $False
+                }
+            }
+        }
+        @{
+            Name = 'Startup script deployed'
+            Test = {
+                Test-Path (Join-Path $Script:BasePath 'scripts\windows-startup.ps1') -PathType Leaf
+            }
+        }
+        @{
+            Name = 'Graphical startup task registered'
+            Test = {
+                $Null -ne (Get-ScheduledTask -TaskName 'Graphical Environment Startup' -ErrorAction Stop)
+            }
+        }
+        @{
+            Name = 'Komorebi watchdog task registered'
+            Test = {
+                $Null -ne (Get-ScheduledTask -TaskName 'Komorebi Process Watchdog' -ErrorAction Stop)
+            }
+        }
+        @{
+            Name = 'No third-party autostart entries remain'
+            Test = {
+                try {
+                    $CheckRunKeyPaths = @(
+                        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+                        'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+                        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
+                        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+                    )
+                    foreach ($KeyPath in $CheckRunKeyPaths) {
+                        if (-not (Test-Path -Path $KeyPath)) { continue }
+                        $Key = Get-Item -Path $KeyPath
+                        foreach ($ValueName in @($Key.GetValueNames())) {
+                            if ([String]::IsNullOrEmpty($ValueName)) { continue }
+                            $ValueText = [String]$Key.GetValue($ValueName)
+                            if ($ValueName -match $Pattern -or $ValueText -match $Pattern) {
+                                return $False
+                            }
+                        }
+                    }
+                    $CheckStartupFolders = @(
+                        (Join-Path $Env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'),
+                        (Join-Path $Env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Startup')
+                    )
+                    foreach ($Folder in $CheckStartupFolders) {
+                        if (-not (Test-Path -Path $Folder)) { continue }
+                        $Hit = Get-ChildItem -Path $Folder -File -Force -ErrorAction SilentlyContinue |
+                            Where-Object { $_.Name -match $Pattern }
+                        if ($Hit) { return $False }
+                    }
+                    return $True
+                } catch {
+                    return $False
+                }
+            }
+        }
+    )
+
+    $FailedChecks = [System.Collections.Generic.List[string]]::new()
+    foreach ($Check in $Checks) {
+        Assert-SetupCheck -Name $Check.Name -Test $Check.Test -FailedChecks ([ref]$FailedChecks)
+    }
+
+    if ($FailedChecks.Count -gt 0) {
+        $Script:HadErrors = $True
+        Write-SetupLog -Msg "Verification failed for $($FailedChecks.Count) check(s)" -Type 'ERROR'
+    } else {
+        Write-SetupLog -Msg 'Verification passed for all checks' -Type 'SUCCESS'
+    }
+}
+
+#endregion
+
+#region Main
+
+try {
+    $Script:BasePath = [Environment]::GetFolderPath('UserProfile')
+    $Script:Downloads = Join-Path $Script:BasePath 'Downloads'
+    $Script:ScriptsPath = Join-Path $Script:BasePath 'scripts'
+    $Script:LogPath = Join-Path $Script:ScriptsPath "setup.$Script:SetupRunId.log"
+
+    if ($WhatIf) {
+        Write-SetupLog -Msg 'Provisioning started' -Type 'WHATIF'
+    } else {
+        New-Item -ItemType Directory -Force -Path $Script:Downloads, $Script:ScriptsPath, $Script:WorkPath | Out-Null
+        Set-Content -Path $Script:LogPath -Value "Provisioning started: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+    }
+
+    Write-SetupLog -Msg 'Starting provisioning'
 
     Write-SetupLog -Msg 'Collecting user preferences...'
-
-    $InstallAllRecommendedPackages = $False
-    $Response = Read-TimedChoice `
-        'Install all recommended packages? [y/N] (Choosing N installs only strictly necessary packages)' `
-        'n'
-    if ($Response -eq 'y') {
-        $InstallAllRecommendedPackages = $True
-    } elseif ($Response -and $Response -ne 'n') {
-        Write-SetupLog -Msg "Unrecognized package installation choice: '$Response'. Defaulting to strictly necessary packages" -Type 'WARN'
-    }
-
-    $InstallFedoraWSL = $False
-    $Response = Read-TimedChoice -Prompt 'Install the latest Fedora on WSL? [y/N]' -Default 'n'
-    if ($Response -eq 'y') {
-        $InstallFedoraWSL = $True
-    }
-
+    $InstallAllRecommendedPackages = Read-YesNoChoice -Prompt 'Install all recommended packages? [y/N] (Choosing N installs only strictly necessary packages)'
+    $InstallFedoraWSL = Read-YesNoChoice -Prompt 'Install the latest Fedora on WSL? [y/N]'
     Write-SetupLog -Msg 'User preferences collected. Starting provisioning...'
 
     Write-Phase -Name 'Package manager and fonts'
-
-    Invoke-Step -Name 'winget' -ScriptBlock {
-        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            $Pkg = Join-Path $Downloads 'winget.msixbundle'
-            Get-File -Url 'https://aka.ms/getwinget' -Out $Pkg
-            Add-AppxPackage $Pkg
-            Start-Sleep -Seconds 5
-        }
-    }
-
-    Invoke-Step -Name 'fonts' -ScriptBlock {
-        $FontsPath = Join-Path $Env:WINDIR 'Fonts'
-        
-        # Check if fonts are already installed
-        $FiraCodeFonts = Get-ChildItem $FontsPath -File | Where-Object { $_.Name -like 'FiraCodeNerdFont*.ttf' }
-        $BaiJamjureeFonts = Get-ChildItem $FontsPath -File | Where-Object { $_.Name -like '*BaiJamjuree*.ttf' -or $_.Name -like '*BaiJamjuree*.otf' }
-        
-        if ($FiraCodeFonts.Count -gt 0 -and $BaiJamjureeFonts.Count -gt 0) {
-            Write-SetupLog -Msg 'FiraCode Nerd Font and Bai Jamjuree fonts are already installed, skipping font installation'
-            Write-SetupLog -Msg 'Set the Windows UI font substitution to FiraCode Nerd Font; sign out or restart to apply it'
-            Set-WindowsTerminalFont
-            return
-        }
-        
-        $FontArchive = Join-Path $Downloads 'WindowsSetup-fonts'
-        $FiraCodeArchive = Join-Path $Downloads 'FiraCode.zip'
-
-        try {
-            $FiraCodeAsset = Get-LatestGitHubAsset -Repository 'ryanoasis/nerd-fonts' -AssetName 'FiraCode.zip'
-            Get-File -Url $FiraCodeAsset.Url -Out $FiraCodeArchive -ExpectedSha256 $FiraCodeAsset.Sha256
-
-            if (Test-Path $FontArchive) {
-                Remove-Item $FontArchive -Recurse -Force
-            }
-            New-Item -ItemType Directory -Force -Path $FontArchive | Out-Null
-
-            $FiraCodeDirectory = Join-Path $FontArchive 'FiraCode'
-            $BaiJamjureeDirectory = Join-Path $FontArchive 'BaiJamjuree'
-            Expand-Archive $FiraCodeArchive $FiraCodeDirectory -Force
-
-            New-Item -ItemType Directory -Force -Path $BaiJamjureeDirectory | Out-Null
-            $BaiJamjureeAssets = Invoke-RestMethod `
-                'https://api.github.com/repos/google/fonts/contents/ofl/baijamjuree' `
-                -Headers @{ 'User-Agent' = 'WindowsSetup' } |`
-                Where-Object { $_.Name -match '\.(ttf|otf)$' }
-            foreach ($Asset in $BaiJamjureeAssets) {
-                Get-File -Url "https://raw.githubusercontent.com/google/fonts/main/ofl/baijamjuree/$($Asset.Name)" `
-                    -Out (Join-Path $BaiJamjureeDirectory $Asset.Name)
-            }
-
-            $FiraCodeFiles = Get-ChildItem $FiraCodeDirectory -Recurse -File |`
-                Where-Object { $_.Name -like 'FiraCodeNerdFont*.ttf' }
-            $BaiJamjureeFiles = Get-ChildItem $BaiJamjureeDirectory -Recurse -File |`
-                Where-Object { $_.Extension -in @('.ttf', '.otf') }
-
-            if (-not $FiraCodeFiles) {
-                throw 'FiraCode Nerd Font files were not found in the downloaded archive.'
-            }
-            if (-not $BaiJamjureeFiles) {
-                throw 'Bai Jamjuree font files were not found in the downloaded archive.'
-            }
-
-            Install-FontFiles (@($FiraCodeFiles) + @($BaiJamjureeFiles))
-
-            $FontSubstitutesPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontSubstitutes'
-            New-Item -Path $FontSubstitutesPath -Force | Out-Null
-            New-ItemProperty `
-                -Path $FontSubstitutesPath `
-                -Name 'Segoe UI' `
-                -Value 'FiraCode Nerd Font' `
-                -PropertyType String `
-                -Force | Out-Null
-
-            Write-SetupLog -Msg 'Installed FiraCode NF, FiraCode Mono NF, and Bai Jamjuree system-wide'
-            Write-SetupLog -Msg 'Set the Windows UI font substitution to FiraCode Nerd Font; sign out or restart to apply it'
-
-            Set-WindowsTerminalFont
-        } finally {
-            # Clean up font archive directory and downloaded zip
-            Remove-Item $FontArchive -Recurse -Force -ErrorAction SilentlyContinue
-            Remove-Item $FiraCodeArchive -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    Invoke-Step -Name 'packages' -ScriptBlock {
-        $PackageList = Join-Path $Env:TEMP 'WindowsSetup-winget-packages.txt'
-        $StrictlyNecessaryPackages = @(
-            'LGUG2Z.komorebi',
-            'LGUG2Z.whkd',
-            'AutoHotkey.AutoHotkey',
-            'Microsoft.PowerToys',
-            'Microsoft.PowerShell',
-            'MSYS2.MSYS2'
-        )
-
-        try {
-            Get-RawRepositoryFile -RelativePath 'Windows/winget-packages.txt' -Out $PackageList
-
-            $AllRecommendedPackages = Get-Content $PackageList |`
-                ForEach-Object { $_.Trim() } |`
-                Where-Object { $_ -and -not $_.StartsWith('#') }
-
-            $PackagesToInstall = if ($InstallAllRecommendedPackages) {
-                $AllRecommendedPackages
-            } else {
-                $StrictlyNecessaryPackages
-            }
-
-            # Get list of all installed packages once in user context to speed up checking
-            # This catches both system-wide and user-installed packages (like Spotify)
-            # We run this in user context because admin context doesn't see user-installed packages
-            $InstalledPackageIds = @{}
-            try {
-                $InstalledPackageIds = Get-UserInstalledPackageIds
-                if ($InstalledPackageIds.Count -eq 0) {
-                    # Fallback to admin context if user context returned nothing
-                    Write-SetupLog -Msg "User context winget list returned no packages, falling back to admin context" -Type 'WARN'
-                    $AllInstalled = winget list --accept-source-agreements --disable-interactivity 2>$Null
-                    $AllInstalled -split '\r?\n' | ForEach-Object {
-                        if ($_ -match '\b([^\s]+)\s') {
-                            $InstalledPackageIds[$Matches[1]] = $True
-                        }
-                    }
-                }
-            } catch {
-                Write-SetupLog -Msg ("Could not get list of installed packages: {0}" -f $_.Exception.Message) -Type 'WARN'
-            }
-
-            foreach ($PackageId in $PackagesToInstall) {
-                if ($InstalledPackageIds.ContainsKey($PackageId)) {
-                    Write-SetupLog -Msg "Skipping already installed package $PackageId"
-                    continue
-                }
-                if ($PackageId -eq 'Spotify.Spotify') {
-                    Install-SpotifyNonElevated
-                } else {
-                    Install-SetupPackage -Id $PackageId
-                }
-            }
-        } finally {
-            # Clean up the temporary package list file
-            Remove-Item $PackageList -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    Invoke-Step -Name 'msys2-setup' -ScriptBlock {
-        $Msys2SetupScript = Join-Path $PSScriptRoot 'msys2_setup.ps1'
-        
-        # Check if we're running from temp directory (elevated) and the script wasn't copied
-        $Msys2SetupFromTemp = Join-Path $Env:TEMP 'msys2_setup.ps1'
-        if (-not (Test-Path $Msys2SetupScript -PathType Leaf) -and (Test-Path $Msys2SetupFromTemp -PathType Leaf)) {
-            $Msys2SetupScript = $Msys2SetupFromTemp
-        }
-        
-        if (-not (Test-Path $Msys2SetupScript -PathType Leaf)) {
-            Write-SetupLog -Msg "MSYS2 setup script not found at $Msys2SetupScript, skipping developer environment configuration" -Type 'WARN'
-            return
-        }
-        
-        Write-SetupLog -Msg 'Invoking MSYS2 setup script...'
-        
-        $Msys2Arguments = @()
-        if ($WhatIf) {
-            $Msys2Arguments += '-WhatIf'
-        }
-        
-        # Capture output from msys2_setup.ps1 to help diagnose issues
-        $Msys2Log = Join-Path $ScriptsPath 'msys2_setup_from_main.log'
-        $Process = Start-Process -FilePath 'pwsh' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$Msys2SetupScript`" @Msys2Arguments" -Wait -PassThru -RedirectStandardOutput $Msys2Log -RedirectStandardError $Msys2Log -NoNewWindow
-        
-        if ($Process.ExitCode -ne 0) {
-            Write-SetupLog -Msg "MSYS2 setup script failed with exit code $($Process.ExitCode)" -Type 'ERROR'
-            if (Test-Path $Msys2Log) {
-                $ErrorContent = Get-Content $Msys2Log -Tail 20
-                Write-SetupLog -Msg "MSYS2 setup last 20 lines of output: $($ErrorContent -join "; ")" -Type 'ERROR'
-            }
-            throw 'MSYS2 setup failed'
-        }
-        
-        Write-SetupLog -Msg 'MSYS2 setup completed successfully' -Type 'SUCCESS'
-        Remove-Item $Msys2Log -Force -ErrorAction SilentlyContinue
-    }
-
-    Invoke-Step -Name 'dotfiles-vimrc' -ScriptBlock {
-        $VimrcSource = Join-Path $BasePath '.vimrc'
-        $VimrcUrl = 'https://raw.githubusercontent.com/almostlight/dotfiles/main/home/headless/rc/.vimrc'
-        
-        if (Test-Path $VimrcSource) {
-            Write-SetupLog -Msg "vimrc already exists at $VimrcSource"
-        } else {
-            Write-SetupLog -Msg 'Downloading .vimrc from dotfiles...'
-            Get-File -Url $VimrcUrl -Out $VimrcSource
-            Write-SetupLog -Msg "Downloaded .vimrc to $VimrcSource" -Type 'SUCCESS'
-        }
-    }
+    Invoke-Step -Name 'winget' -ScriptBlock { Install-WingetCli }
+    Invoke-Step -Name 'fonts' -ScriptBlock { Install-Fonts }
+    Invoke-Step -Name 'packages' -ScriptBlock { Install-Packages -AllRecommended:$InstallAllRecommendedPackages }
+    Invoke-Step -Name 'msys2-setup' -ScriptBlock { Invoke-Msys2Setup }
+    Invoke-Step -Name 'dotfiles-vimrc' -ScriptBlock { Install-Vimrc }
 
     Write-Phase -Name 'PowerToys configuration'
-
-    Invoke-Step -Name 'powertoys' -ScriptBlock {
-        $PowerToysCli = Join-Path $Env:LOCALAPPDATA 'PowerToys\bin\PowerToys.Settings.CLI.exe'
-        $PowerToysExe = Join-Path $Env:LOCALAPPDATA 'PowerToys\PowerToys.exe'
-
-        if (-not (Test-Path $PowerToysCli)) {
-            Write-SetupLog -Msg "PowerToys CLI not found at $PowerToysCli, skipping PowerToys configuration" -Type 'WARN'
-            return
-        }
-
-        $PowerToysRunning = @(Get-Process -Name 'PowerToys' -ErrorAction SilentlyContinue)
-        if ($PowerToysRunning) {
-            Write-SetupLog -Msg 'Stopping PowerToys to configure modules...'
-            foreach ($Process in $PowerToysRunning) {
-                Stop-Process -Id $Process.Id -Force -ErrorAction Stop
-            }
-            Start-Sleep -Seconds 3
-        }
-
-        Write-SetupLog -Msg 'Configuring PowerToys modules...'
-
-        foreach ($Module in @('PowerLauncher', 'AutoHideCursor', 'PowerAccent', 'PowerPreview', 'RegistryPreview')) {
-            & $PowerToysCli enable $Module
-            if ($LASTEXITCODE -ne 0) {
-                throw "PowerToys failed to enable $Module with exit code $LASTEXITCODE"
-            }
-        }
-        foreach ($Module in @('FancyZones', 'Workspaces', 'AltWindowCycle')) {
-            & $PowerToysCli disable $Module
-            if ($LASTEXITCODE -ne 0) {
-                throw "PowerToys failed to disable $Module with exit code $LASTEXITCODE"
-            }
-        }
-
-        Write-SetupLog -Msg 'Setting PowerLauncher hotkey to Alt+Space...'
-        $SettingsConfigured = $False
-        $SettingsPath = Join-Path $Env:LOCALAPPDATA 'Microsoft\PowerToys\PowerToys Run\settings.json'
-        if (Test-Path $SettingsPath) {
-            $CurrentSettings = Get-Content $SettingsPath -Raw | ConvertFrom-Json
-            if (-not $CurrentSettings.Properties) {
-                $CurrentSettings | Add-Member -MemberType NoteProperty -Name Properties -Value ([pscustomobject]@{})
-            }
-            $CurrentSettings.Properties.open_powerlauncher = @{ win=$False; ctrl=$False; alt=$True; shift=$False; code=32; key='' }
-            $CurrentSettings | ConvertTo-Json -Depth 10 | Set-Content $SettingsPath -Encoding utf8
-            $SettingsConfigured = $True
-        }
-        $SettingsPath2 = Join-Path $Env:LOCALAPPDATA 'Microsoft\PowerToys\PowerToys.Run\settings.json'
-        if (Test-Path $SettingsPath2) {
-            $CurrentSettings = Get-Content $SettingsPath2 -Raw | ConvertFrom-Json
-            $CurrentSettings.hotkey = @{ win=$False; ctrl=$False; alt=$True; shift=$False; code=32 }
-            $CurrentSettings.enabled = $True
-            $CurrentSettings | ConvertTo-Json -Depth 10 | Set-Content $SettingsPath2 -Encoding utf8
-            $SettingsConfigured = $True
-        }
-        if (-not $SettingsConfigured) {
-            throw 'PowerLauncher settings file was not found'
-        }
-
-        Write-SetupLog -Msg 'Restarting PowerToys...'
-        if (-not (Test-Path $PowerToysExe -PathType Leaf)) {
-            throw "PowerToys executable was not found: $PowerToysExe"
-        }
-        Start-Process $PowerToysExe -ErrorAction Stop | Out-Null
-        Start-Sleep -Seconds 5
-        if (-not (Get-Process -Name 'PowerToys' -ErrorAction SilentlyContinue)) {
-            throw 'PowerToys did not start after configuration'
-        }
-
-        Write-SetupLog -Msg 'PowerToys configuration complete'
-    }
+    Invoke-Step -Name 'powertoys' -ScriptBlock { Set-PowerToysConfiguration }
 
     Write-Phase -Name 'Optional WSL installation'
-
-    Invoke-Step -Name 'fedora-wsl' -ScriptBlock {
-        if ($InstallFedoraWSL) {
-            Write-SetupLog -Msg 'Installing Fedora on WSL'
-
-            if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) {
-                Write-SetupLog -Msg 'WSL is not installed. Please install WSL first.' -Type 'WARN'
-                return
-            }
-
-            $Distros = (wsl --list --quiet 2>$Null) -join '' -replace '\x00', ''
-            if ($Distros -match 'Fedora') {
-                Write-SetupLog -Msg 'Fedora is already installed on WSL'
-                return
-            }
-
-            Write-SetupLog -Msg 'Downloading and installing Fedora via WSL...'
-            wsl --install -d Fedora
-            if ($LASTEXITCODE -ne 0) {
-                throw "Fedora WSL installation failed with exit code $LASTEXITCODE"
-            }
-            Write-SetupLog -Msg 'Fedora installed on WSL successfully'
-        } else {
-            Write-SetupLog -Msg 'Skipping Fedora WSL installation'
-        }
-    }
+    Invoke-Step -Name 'fedora-wsl' -ScriptBlock { Install-FedoraWsl -Install:$InstallFedoraWSL }
 
     Write-Phase -Name 'Configuration and startup'
-
-    Invoke-Step -Name 'home-config-and-startup' -ScriptBlock {
-        $RepoDir = Join-Path $BasePath '.almostlight-windows-setup'
-        
-        if (-not (Test-Path $RepoDir)) {
-            if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-                throw 'Git is required to clone the WindowsSetup repository'
-            }
-            Write-SetupLog -Msg 'Cloning repository with git'
-            & git clone https://github.com/almostlight/WindowsSetup.git $RepoDir --depth 1
-            if ($LASTEXITCODE -ne 0) {
-                throw "Git clone failed with exit code $LASTEXITCODE"
-            }
-            Write-SetupLog -Msg "Repository cloned to $RepoDir"
-        } else {
-            Write-SetupLog -Msg "Repository already exists at $RepoDir"
-        }
-        
-        $RepoHomeDir = Join-Path $RepoDir 'Windows\home'
-        
-        $ConfigFiles = @{
-            'komorebi.json' = 'komorebi.json'
-            'komorebi.bar.json' = 'komorebi.bar.json'
-            'komorebi.bar.1.json' = 'komorebi.bar.1.json'
-            '.config\whkdrc' = '.config\whkdrc'
-            'scripts\autohotkey\loop_accept.ahk' = 'scripts\autohotkey\loop_accept.ahk'
-            'scripts\autohotkey\master.ahk' = 'scripts\autohotkey\master.ahk'
-            'scripts\windows-startup.ps1' = 'scripts\windows-startup.ps1'
-        }
-        
-        foreach ($RelativePath in $ConfigFiles.Keys) {
-            $SourceFile = Join-Path $RepoHomeDir $RelativePath
-            $Target = Join-Path $BasePath $ConfigFiles[$RelativePath]
-            
-            New-Item -ItemType Directory -Force -Path (Split-Path $Target) | Out-Null
-            
-            if ($RelativePath -eq 'scripts\windows-startup.ps1' -and`
-                (Test-Path (Join-Path $Env:TEMP 'windows-setup-startup.ps1'))) {
-                $TargetItem = Get-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue
-                if ($TargetItem) {
-                    Remove-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue
-                }
-                Copy-Item (Join-Path $Env:TEMP 'windows-setup-startup.ps1') $Target -Force -ErrorAction SilentlyContinue
-                if (Test-Path $Target -PathType Leaf) {
-                    Write-SetupLog -Msg "Copied startup script to $Target"
-                }
-            } elseif (Test-Path $SourceFile -PathType Leaf) {
-                try {
-                    Set-SymbolicLink -Source $SourceFile -Target $Target
-                } catch {
-                    Write-SetupLog -Msg ('Failed to create symlink for {0} -> {1}: {2}' -f $SourceFile, $Target, $_.Exception.Message) -Type 'WARN'
-                }
-            } else {
-                Write-SetupLog -Msg "Source file not found, skipping: $SourceFile" -Type 'WARN'
-            }
-        }
-
-        Set-DefaultWallpaper -RepositoryPath (Join-Path $RepoDir 'Windows')
-        
-        $SourceVimrc = Join-Path $BasePath '.vimrc'
-        $TargetVimrc = Join-Path $Env:LOCALAPPDATA 'Microsoft VS Code\.vimrc'
-        
-        if (Test-Path $SourceVimrc) {
-            Set-SymbolicLink -Source $SourceVimrc -Target $TargetVimrc
-            Write-SetupLog -Msg "Created symlink from $SourceVimrc to $TargetVimrc" -Type 'SUCCESS'
-        } else {
-            Write-SetupLog -Msg "Source .vimrc not found at $SourceVimrc, skipping symlink" -Type 'WARN'
-        }
-        
-        $StartupScript = Join-Path $BasePath 'scripts\windows-startup.ps1'
-        if (-not (Test-Path $StartupScript -PathType Leaf)) {
-            throw "Startup script was not deployed: $StartupScript"
-        }
-
-        $Shell = New-Object -ComObject WScript.Shell
-        $ShellApplication = New-Object -ComObject Shell.Application
-        $HomeFolder = $ShellApplication.Namespace($BasePath)
-        if (-not $HomeFolder) {
-            throw "Could not access the user home folder: $BasePath"
-        }
-        $HomeFolder.Self.InvokeVerb('pintohome')
-        Write-SetupLog -Msg 'Pinned the user home folder to Quick Access'
-
-        $StartupFolder = Join-Path $Env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Startup'
-        Remove-Item (Join-Path $StartupFolder '01-startup.lnk') -Force -ErrorAction SilentlyContinue
-
-        $StartupTaskName = 'Graphical Environment Startup'
-        $PowerShellPath = Join-Path $Env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $TaskAction = New-ScheduledTaskAction `
-            -Execute $PowerShellPath `
-            -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartupScript`""
-        $TaskTrigger = New-ScheduledTaskTrigger -AtLogOn -User "$Env:USERDOMAIN\$Env:USERNAME"
-        $TaskPrincipal = New-ScheduledTaskPrincipal `
-            -UserId "$Env:USERDOMAIN\$Env:USERNAME" `
-            -LogonType Interactive `
-            -RunLevel Highest
-        $TaskSettings = New-ScheduledTaskSettingsSet `
-            -Priority 0 `
-            -AllowStartIfOnBatteries `
-            -DontStopIfGoingOnBatteries
-        Register-ScheduledTask `
-            -TaskName $StartupTaskName `
-            -Action $TaskAction `
-            -Trigger $TaskTrigger `
-            -Principal $TaskPrincipal `
-            -Settings $TaskSettings `
-            -Force | Out-Null
-        Write-SetupLog -Msg 'Configured scheduled startup task'
-
-        $WatchdogTaskName = 'Komorebi Process Watchdog'
-        $WatchdogAction = New-ScheduledTaskAction `
-            -Execute $PowerShellPath `
-            -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartupScript`" -BarWatchdog"
-        $WatchdogTrigger = New-ScheduledTaskTrigger -AtLogOn -User "$Env:USERDOMAIN\$Env:USERNAME"
-        $WatchdogSettings = New-ScheduledTaskSettingsSet `
-            -RestartCount 999 `
-            -RestartInterval (New-TimeSpan -Minutes 1) `
-            -ExecutionTimeLimit ([TimeSpan]::Zero) `
-            -StartWhenAvailable `
-            -AllowStartIfOnBatteries `
-            -DontStopIfGoingOnBatteries
-        Register-ScheduledTask `
-            -TaskName $WatchdogTaskName `
-            -Action $WatchdogAction `
-            -Trigger $WatchdogTrigger `
-            -Principal $TaskPrincipal `
-            -Settings $WatchdogSettings `
-            -Force | Out-Null
-        Start-ScheduledTask -TaskName $WatchdogTaskName
-        Write-SetupLog -Msg 'Configured Komorebi process watchdog task'
-
-        $LocalStartupPath = "$Env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
-        $ConfigDir = Join-Path $BasePath '.config'
-
-        $LocalStartupShortcut = $Shell.CreateShortcut((Join-Path $ConfigDir 'startup-local.lnk'))
-        $LocalStartupShortcut.TargetPath = $LocalStartupPath
-        $LocalStartupShortcut.Save()
-
-        $GlobalStartupShortcut = $Shell.CreateShortcut((Join-Path $ConfigDir 'startup-global.lnk'))
-        $GlobalStartupPath = Join-Path $Env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Startup'
-        $GlobalStartupShortcut.TargetPath = $GlobalStartupPath
-        $GlobalStartupShortcut.Save()
-
-        Write-SetupLog -Msg 'Created shortcuts to local and global startup folders in .config'
-    }
+    Invoke-Step -Name 'home-config-and-startup' -ScriptBlock { Deploy-HomeConfiguration }
 
     Write-Phase -Name 'System and desktop settings'
-
-    Invoke-Step -Name 'rdp' -ScriptBlock {
-        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name 'fDenyTSConnections' -Value 0
-        Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
-    }
-
-    Invoke-Step -Name 'ui-and-komorebi-hotkeys' -ScriptBlock {
-        # Helper function to safely set registry properties
-        function Safe-Set-ItemProperty {
-            param (
-                [string]$Path,
-                [string]$Name,
-                [object]$Value,
-                [string]$Type = 'String'
-            )
-            try {
-                Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type $Type -ErrorAction Stop | Out-Null
-            } catch {
-                Write-SetupLog -Msg ('Failed to set registry {0}"{1}: {2}' -f $Path, $Name, $_.Exception.Message) -Type 'WARN'
-            }
-        }
-
-        try {
-            $P = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
-            if (-not (Test-Path $P)) {
-                New-Item $P -ErrorAction SilentlyContinue | Out-Null
-            }
-            Safe-Set-ItemProperty -Path $P -Name 'AppsUseLightTheme' -Value 0 -Type DWord
-            Safe-Set-ItemProperty -Path $P -Name 'SystemUsesLightTheme' -Value 0 -Type DWord
-            Safe-Set-ItemProperty -Path $P -Name 'EnableTransparency' -Value 0 -Type DWord
-            
-            # Broadcast theme change to apply dark mode immediately
-            $Null = Start-Process -FilePath 'rundll32.exe' -ArgumentList 'user32.dll,UpdatePerUserSystemParameters' -WindowStyle Hidden -Wait
-            # Also broadcast WM_SETTINGCHANGE to ensure all windows update
-            $Null = Start-Process -FilePath 'rundll32.exe' -ArgumentList 'user32.dll,SendMessageTimeoutA 0xFFFF 0x001A 0 0 SMTO_ABORTIFHUNG 5000' -WindowStyle Hidden -Wait
-
-            $P = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
-            if (-not (Test-Path $P)) {
-                New-Item $P -ErrorAction SilentlyContinue | Out-Null
-            }
-            @{
-                TaskbarAl = 0
-                TaskbarSi = 0
-                SearchboxTaskbarMode = 0
-                TaskbarSearchMode = 0
-                ShowTaskViewButton = 0
-                ShowCopilotButton = 0
-            }.GetEnumerator() | ForEach-Object {
-                Safe-Set-ItemProperty -Path $P -Name $_.Key -Value $_.Value -Type DWord
-            }
-            
-            $TaskbarDeveloperSettingsPath = Join-Path $P 'TaskbarDeveloperSettings'
-            New-Item -Path $TaskbarDeveloperSettingsPath -Force -ErrorAction SilentlyContinue | Out-Null
-            Safe-Set-ItemProperty -Path $TaskbarDeveloperSettingsPath -Name 'TaskbarEndTask' -Value 1 -Type DWord
-
-            $LegacyContextMenuPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
-            New-Item -Path $LegacyContextMenuPath -Force -ErrorAction SilentlyContinue | Out-Null
-            Safe-Set-ItemProperty -Path $LegacyContextMenuPath -Name '(default)' -Value '' -Type String
-
-            Safe-Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'WindowArrangementActive' -Value 0 -Type DWord
-            Safe-Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Name 'EnableSnapAssist' -Value 0 -Type DWord
-            
-            $AccentPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent'
-            if (-not (Test-Path $AccentPath)) {
-                New-Item $AccentPath -ErrorAction SilentlyContinue | Out-Null
-            }
-            Safe-Set-ItemProperty -Path $AccentPath -Name 'AccentColorMenu' -Value 0xFF24AEDF -Type DWord
-            Safe-Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'ColorPrevalence' -Value 0 -Type DWord
-            
-            $InputMethodPath = 'HKCU:\Control Panel\Input Method'
-            if (-not (Test-Path $InputMethodPath)) {
-                New-Item $InputMethodPath -ErrorAction SilentlyContinue | Out-Null
-            }
-            Safe-Set-ItemProperty -Path $InputMethodPath -Name 'ShowStatus' -Value 2 -Type DWord
-            
-            Write-SetupLog -Msg 'Configured taskbar settings, hid optional taskbar controls and input indicator, enabled End Task, and restored the legacy context menu'
-        } catch {
-            Write-SetupLog -Msg "Error in ui-and-komorebi-hotkeys: $($_.Exception.Message)" -Type 'ERROR'
-            throw $_
-        }
-    }
-
-    Invoke-Step -Name 'unpin-taskbar' -ScriptBlock {
-        $TaskbandPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband'
-        $Taskband = Get-ItemProperty -Path $TaskbandPath -ErrorAction SilentlyContinue
-        $HadPins = $Null -ne $Taskband
-        if ($HadPins) {
-            $PropertyNames = $Taskband.PSObject.Properties.Name
-            $HadPins = ($PropertyNames -contains 'Favorites') -or`
-                ($PropertyNames -contains 'FavoritesResolve')
-        }
-
-        Remove-ItemProperty -Path $TaskbandPath -Name @('Favorites', 'FavoritesResolve') -ErrorAction SilentlyContinue
-        Restart-ExplorerShell
-
-        if ($HadPins) {
-            Write-SetupLog -Msg 'Removed all pinned taskbar items and restarted Explorer'
-        } else {
-            Write-SetupLog -Msg 'No pinned taskbar items found; restarted Explorer to apply taskbar settings'
-        }
-    }
-
-    Invoke-Step -Name 'keyboard' -ScriptBlock {
-        $Lang = New-WinUserLanguageList pl-PL
-        $Lang[0].InputMethodTips.Clear()
-        $Lang[0].InputMethodTips.Add('0415:00000415')
-        Set-WinUserLanguageList $Lang -Force
-        Write-SetupLog -Msg 'Polish language and keyboard layout configured successfully'
-    }
-
-    Invoke-Step -Name 'debloat' -ScriptBlock {
-        $Apps = @(
-            'Microsoft.XboxApp', 'Microsoft.XboxGamingOverlay', 'Microsoft.XboxGameOverlay',
-            'Microsoft.XboxSpeechToTextOverlay', 'Microsoft.GamingApp', 'Microsoft.ZuneMusic',
-            'Microsoft.ZuneVideo', 'Microsoft.BingNews', 'Microsoft.BingWeather', 'Microsoft.GetHelp',
-            'Microsoft.Getstarted', 'Microsoft.MicrosoftOfficeHub', 'Microsoft.People',
-            'Microsoft.PowerAutomateDesktop', 'Microsoft.Todos', 'Microsoft.WindowsFeedbackHub',
-            'MicrosoftTeams', 'Microsoft.SkypeApp'
-        )
-
-        foreach ($A in $Apps) {
-            Get-AppxPackage -Name $A -AllUsers | Remove-AppxPackage -ErrorAction SilentlyContinue
-        }
-
-        Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\Shell' -Name 'OneDrive' -ErrorAction SilentlyContinue
-    }
-
-    Invoke-Step -Name 'scheduled-task-debloat' -ScriptBlock {
-        $TasksToDisable = @(
-            @{ Path = '\Microsoft\Windows\Application Experience\'; Name = 'Microsoft Compatibility Appraiser' }
-            @{ Path = '\Microsoft\Windows\Application Experience\'; Name = 'ProgramDataUpdater' }
-            @{ Path = '\Microsoft\Windows\Customer Experience Improvement Program\'; Name = 'Consolidator' }
-            @{ Path = '\Microsoft\Windows\Customer Experience Improvement Program\'; Name = 'KernelCeipTask' }
-            @{ Path = '\Microsoft\Windows\Customer Experience Improvement Program\'; Name = 'UsbCeip' }
-            @{ Path = '\Microsoft\Windows\Feedback\Siuf\'; Name = 'DmClient' }
-            @{ Path = '\Microsoft\Windows\Feedback\Siuf\'; Name = 'DmClientOnScenarioDownload' }
-        )
-
-        foreach ($TaskDefinition in $TasksToDisable) {
-            $Task = Get-ScheduledTask `
-                -TaskPath $TaskDefinition.Path `
-                -TaskName $TaskDefinition.Name `
-                -ErrorAction SilentlyContinue
-            if (-not $Task) {
-                Write-SetupLog -Msg "Scheduled task not present, skipping: $($TaskDefinition.Path)$($TaskDefinition.Name)"
-                continue
-            }
-
-            if ($Task.State -eq 'Disabled') {
-                Write-SetupLog -Msg "Scheduled task already disabled: $($TaskDefinition.Path)$($TaskDefinition.Name)"
-                continue
-            }
-
-            Disable-ScheduledTask `
-                -TaskPath $TaskDefinition.Path `
-                -TaskName $TaskDefinition.Name `
-                -ErrorAction Stop | Out-Null
-            Write-SetupLog -Msg "Disabled scheduled task: $($TaskDefinition.Path)$($TaskDefinition.Name)"
-        }
-    }
-
-    Invoke-Step -Name 'startup-and-restart-explorer' -ScriptBlock {
-        & (Join-Path $BasePath 'scripts\windows-startup.ps1')
-        Restart-ExplorerShell
-        Write-SetupLog -Msg 'Restarted Explorer shell without opening an Explorer window'
-    }
+    Invoke-Step -Name 'rdp' -ScriptBlock { Enable-RemoteDesktop }
+    Invoke-Step -Name 'ui-and-komorebi-hotkeys' -ScriptBlock { Set-DesktopUiSettings }
+    Invoke-Step -Name 'unpin-taskbar' -ScriptBlock { Clear-TaskbarPins }
+    Invoke-Step -Name 'keyboard' -ScriptBlock { Set-PolishKeyboardLayout }
+    Invoke-Step -Name 'debloat' -ScriptBlock { Remove-BloatwareApps }
+    Invoke-Step -Name 'scheduled-task-debloat' -ScriptBlock { Disable-TelemetryScheduledTasks }
+    Invoke-Step -Name 'disable-app-autostart' -ScriptBlock { Disable-AppAutostart }
+    Invoke-Step -Name 'startup-and-restart-explorer' -ScriptBlock { Invoke-StartupAndRestartExplorer }
 
     Invoke-FinalVerification
 
     Write-SetupLog -Msg 'Provisioning complete'
 } catch {
-    $Global:HadErrors = $True
+    $Script:HadErrors = $True
     Write-SetupLog -Msg "ERROR: $_" -Type 'ERROR'
-}
-
-if (Test-Path $WorkPath) {
-    Remove-Item $WorkPath -Recurse -Force -ErrorAction SilentlyContinue
+} finally {
+    if (Test-Path $Script:WorkPath) {
+        Remove-Item $Script:WorkPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 if (-not $WhatIf) {
-    Write-Host "Setup log: $LogPath"
-    # Open the log file automatically
-    if (Test-Path $LogPath) {
-        Start-Process notepad.exe -ArgumentList $LogPath
+    Write-Host "Setup log: $Script:LogPath"
+    if (Test-Path $Script:LogPath) {
+        Start-Process notepad.exe -ArgumentList $Script:LogPath
     }
-    exit $(if ($HadErrors) { 1 } else { 0 })
+    exit $(if ($Script:HadErrors) { 1 } else { 0 })
 }
+
+#endregion

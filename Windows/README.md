@@ -94,6 +94,7 @@ irm https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/wind
 -  **Autologon configuration** - Registry keys for automatic login
 -  **Quick Access shortcuts** - Add Startup folder
 -  **Scheduled-task debloat** - Disable selected Windows telemetry and consumer-experience tasks (tasks are kept and can be re-enabled)
+-  **App autostart disabled** - Removes Discord, Teams, and other third-party apps from the Run/RunOnce registry keys, Startup folders, and logon-trigger scheduled tasks, marks their StartupApproved entries as disabled, and sets Discord's `OPEN_ON_STARTUP=false` so it does not re-add itself
 -  **Komorebi themes** - Install full Komorebi and komorebi-bar configs with the custom dark blue/gold theme
 -  **Komorebi supervision** - Register a dedicated Scheduled Task that keeps both `komorebi` and `komorebi-bar` running after logon and restarts the watchdog if it fails
 
@@ -145,8 +146,8 @@ Use `-WhatIf` to collect preferences and print the setup phases without making c
 
 Each normal run creates a timestamped log at
 `%USERPROFILE%\scripts\setup.<timestamp>.log`. The script verifies the input-method
-indicator, taskbar values, keyboard layout, deployed startup script, and scheduled
-startup/watchdog tasks before finishing. A failed verification is logged as an
+indicator, taskbar values, keyboard layout, deployed startup script, scheduled
+startup/watchdog tasks, and that no third-party autostart entries remain before finishing. A failed verification is logged as an
 error and causes the script to return exit code `1`. The repository is cloned
 with Git; there is no ZIP-download fallback.
 

@@ -1,11 +1,15 @@
 <#
 .SYNOPSIS
-    Shared functions and utilities for Windows setup scripts.
+    Shared functions for the AlmostLight Windows setup scripts.
 
 .DESCRIPTION
-    This module contains common functions used across multiple Windows setup scripts.
-    It provides logging, file download, GitHub API access, and other utility functions.
-    This file should be dot-sourced at the beginning of scripts that need these functions.
+    Dot-source this file at the top of a setup script to get logging, timed
+    console prompts, step execution with error capture, downloads, GitHub
+    helpers, and small registry/shell helpers.
+
+    Functions that accept -LogPath and -WhatIf default to the dot-sourcing
+    script's $Script:LogPath and $Script:WhatIf variables, so a script only
+    needs to set those two variables once.
 
 .NOTES
     File Name: SetupFunctions.ps1
@@ -13,7 +17,7 @@
     License: As-is
 #>
 
-# Ensure ConsoleNative P/Invoke types are available
+# P/Invoke helpers for console input handling and wallpaper changes
 if (-not ('WindowsSetup.ConsoleNative' -as [type])) {
     Add-Type @'
 using System;
@@ -38,15 +42,34 @@ namespace WindowsSetup {
 '@
 }
 
+#region Logging and flow control
+
 function Write-SetupLog {
+    <#
+    .SYNOPSIS
+        Writes a timestamped, leveled message to the console and the setup log.
+    .DESCRIPTION
+        Uses Write-Host for user-facing output and appends to -LogPath unless
+        -WhatIf is set. Defaults to $Script:LogPath / $Script:WhatIf.
+    .PARAMETER Msg
+        The message to log.
+    .PARAMETER Type
+        Severity level: INFO, WARN, ERROR, SUCCESS, or WHATIF.
+    .PARAMETER LogPath
+        Log file path. Defaults to $Script:LogPath.
+    .PARAMETER WhatIf
+        When set, skips writing to the log file. Defaults to $Script:WhatIf.
+    .EXAMPLE
+        Write-SetupLog -Msg 'Done' -Type 'SUCCESS'
+    #>
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
         [string]$Msg,
         [ValidateSet('INFO', 'WARN', 'ERROR', 'SUCCESS', 'WHATIF')]
         [string]$Type = 'INFO',
-        [string]$LogPath,
-        [switch]$WhatIf
+        [string]$LogPath = $Script:LogPath,
+        [switch]$WhatIf = $Script:WhatIf
     )
     $Line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')][$Type] $Msg"
     Write-Host $Line
@@ -58,7 +81,141 @@ function Write-SetupLog {
     }
 }
 
+function Write-Phase {
+    <#
+    .SYNOPSIS
+        Logs the start of a setup phase.
+    .DESCRIPTION
+        Writes a PHASE line through Write-SetupLog.
+    .PARAMETER Name
+        Phase name.
+    .PARAMETER LogPath
+        Log file path. Defaults to $Script:LogPath.
+    .EXAMPLE
+        Write-Phase -Name 'Package manager and fonts'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [string]$LogPath = $Script:LogPath
+    )
+    Write-SetupLog -Msg "PHASE: $Name" -Type 'INFO' -LogPath $LogPath
+}
+
+function Invoke-Step {
+    <#
+    .SYNOPSIS
+        Runs one named setup step with error capture.
+    .DESCRIPTION
+        Logs RUN/WHATIF/FAILED around the script block. The block runs with
+        $ErrorActionPreference = 'Stop'; failures are logged and set
+        $HadErrors (or $Script:HadErrors when no ref is passed) instead of
+        aborting the whole setup. In WhatIf mode the block is not executed.
+    .PARAMETER Name
+        Step name used in log lines.
+    .PARAMETER ScriptBlock
+        The step body.
+    .PARAMETER LogPath
+        Log file path. Defaults to $Script:LogPath.
+    .PARAMETER WhatIf
+        When set, only logs what would run. Defaults to $Script:WhatIf.
+    .PARAMETER HadErrors
+        Optional ref to a boolean flag set to $True on failure.
+    .EXAMPLE
+        Invoke-Step -Name 'winget' -ScriptBlock { Install-WingetCli }
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [Parameter(Mandatory)]
+        [ScriptBlock]$ScriptBlock,
+        [string]$LogPath = $Script:LogPath,
+        [switch]$WhatIf = $Script:WhatIf,
+        [ref]$HadErrors
+    )
+    Write-SetupLog -Msg "RUN: $Name" -Type 'INFO' -LogPath $LogPath -WhatIf:$WhatIf
+    if ($WhatIf) {
+        Write-SetupLog -Msg "Would run $Name" -Type 'WHATIF' -LogPath $LogPath -WhatIf:$False
+        return
+    }
+    $PreviousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Stop'
+        & $ScriptBlock
+    } catch {
+        Write-SetupLog -Msg "FAILED: $Name - $_" -Type 'ERROR' -LogPath $LogPath -WhatIf:$False
+        if ($HadErrors) {
+            $HadErrors.Value = $True
+        } else {
+            $Script:HadErrors = $True
+        }
+    } finally {
+        $ErrorActionPreference = $PreviousErrorActionPreference
+    }
+}
+
+function Assert-SetupCheck {
+    <#
+    .SYNOPSIS
+        Runs one verification check and records failures.
+    .DESCRIPTION
+        Executes the test script block, logs PASS/FAIL, and appends the check
+        name to the -FailedChecks list on failure.
+    .PARAMETER Name
+        Check name used in log lines.
+    .PARAMETER Test
+        Script block returning $True when the check passes.
+    .PARAMETER FailedChecks
+        Ref to a [System.Collections.Generic.List[string]] of failed checks.
+    .PARAMETER LogPath
+        Log file path. Defaults to $Script:LogPath.
+    .PARAMETER WhatIf
+        Passed through to Write-SetupLog. Defaults to $Script:WhatIf.
+    .EXAMPLE
+        Assert-SetupCheck -Name 'RDP enabled' -Test { ... } -FailedChecks ([ref]$Failed)
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [Parameter(Mandatory)]
+        [ScriptBlock]$Test,
+        [Parameter(Mandatory)]
+        [ref]$FailedChecks,
+        [string]$LogPath = $Script:LogPath,
+        [switch]$WhatIf = $Script:WhatIf
+    )
+    try {
+        if (& $Test) {
+            Write-SetupLog -Msg "PASS: $Name" -Type 'SUCCESS' -LogPath $LogPath -WhatIf:$WhatIf
+        } else {
+            Write-SetupLog -Msg "FAIL: $Name" -Type 'ERROR' -LogPath $LogPath -WhatIf:$WhatIf
+            $FailedChecks.Value.Add($Name) | Out-Null
+        }
+    } catch {
+        Write-SetupLog -Msg "FAIL: $Name - $($_.Exception.Message)" -Type 'ERROR' -LogPath $LogPath -WhatIf:$WhatIf
+        $FailedChecks.Value.Add($Name) | Out-Null
+    }
+}
+
 function Read-TimedChoice {
+    <#
+    .SYNOPSIS
+        Prompts for a single-character answer with a countdown timeout.
+    .DESCRIPTION
+        Returns -Default on timeout, on Enter, or when console input is
+        redirected (e.g. piped execution).
+    .PARAMETER Prompt
+        Prompt text shown with the remaining seconds.
+    .PARAMETER Default
+        Value returned on timeout or Enter.
+    .PARAMETER TimeoutSeconds
+        Countdown length in seconds.
+    .EXAMPLE
+        $Answer = Read-TimedChoice -Prompt 'Install all? [y/N]' -Default 'n' -TimeoutSeconds 5
+    #>
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
@@ -115,47 +272,28 @@ function Read-TimedChoice {
     }
 }
 
-function Invoke-Step {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory)]
-        [string]$Name,
-        [Parameter(Mandatory)]
-        [ScriptBlock]$ScriptBlock,
-        [string]$LogPath,
-        [switch]$WhatIf,
-        [ref]$HadErrors
-    )
-    Write-SetupLog -Msg "RUN: $Name" -Type 'INFO' -LogPath $LogPath -WhatIf:$WhatIf
-    if ($WhatIf) {
-        Write-SetupLog -Msg "WHATIF: Would run $Name" -Type 'WHATIF' -LogPath $LogPath -WhatIf:$False
-        return
-    }
-    $PreviousErrorActionPreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Stop'
-        & $ScriptBlock
-    } catch {
-        Write-SetupLog -Msg "FAILED: $Name - $_" -Type 'ERROR' -LogPath $LogPath -WhatIf:$False
-        if ($HadErrors) {
-            $HadErrors.Value = $True
-        }
-    } finally {
-        $ErrorActionPreference = $PreviousErrorActionPreference
-    }
-}
+#endregion
 
-function Write-Phase {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory)]
-        [string]$Name,
-        [string]$LogPath
-    )
-    Write-SetupLog -Msg "PHASE: $Name" -Type 'INFO' -LogPath $LogPath
-}
+#region Downloads and GitHub
 
 function Get-File {
+    <#
+    .SYNOPSIS
+        Downloads a file with retries and optional SHA-256 verification.
+    .DESCRIPTION
+        Downloads to a staging file inside -WorkPath, verifies size and
+        optional hash, then moves it to -Out. Retries up to 3 times.
+    .PARAMETER Url
+        URL to download.
+    .PARAMETER Out
+        Final destination path.
+    .PARAMETER ExpectedSha256
+        Optional expected SHA-256 hex digest.
+    .PARAMETER WorkPath
+        Directory for the staging download. Defaults to $Env:TEMP.
+    .EXAMPLE
+        Get-File -Url 'https://aka.ms/getwinget' -Out $Pkg
+    #>
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
@@ -191,42 +329,138 @@ function Get-File {
     }
 }
 
+function Get-RawRepositoryFile {
+    <#
+    .SYNOPSIS
+        Downloads a file from the raw GitHub repository.
+    .DESCRIPTION
+        Thin wrapper over Get-File using the WindowsSetup raw base URL.
+    .PARAMETER RelativePath
+        Path relative to the repository root, e.g. 'Windows/winget-packages.txt'.
+    .PARAMETER Out
+        Destination path.
+    .PARAMETER BaseUrl
+        Raw content base URL.
+    .PARAMETER WorkPath
+        Directory for the staging download.
+    .EXAMPLE
+        Get-RawRepositoryFile -RelativePath 'Windows/winget-packages.txt' -Out $List
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$RelativePath,
+        [Parameter(Mandatory)]
+        [string]$Out,
+        [string]$BaseUrl = 'https://raw.githubusercontent.com/almostlight/WindowsSetup/main',
+        [string]$WorkPath = $Env:TEMP
+    )
+    Get-File -Url "$BaseUrl/$RelativePath" -Out $Out -WorkPath $WorkPath
+}
+
 function Get-LatestGitHubAsset {
+    <#
+    .SYNOPSIS
+        Gets the download URL and SHA-256 of an asset from a GitHub release.
+    .DESCRIPTION
+        Queries the latest release of a repository and matches one asset by
+        exact name or wildcard pattern. Uses $Env:GITHUB_TOKEN when set and
+        retries once after 60 seconds on rate limiting.
+    .PARAMETER Repository
+        Repository in 'owner/name' form.
+    .PARAMETER AssetName
+        Exact asset name to match.
+    .PARAMETER AssetPattern
+        Wildcard pattern to match when -AssetName is not given.
+    .PARAMETER MaxRetries
+        Number of retries after a rate-limit response.
+    .EXAMPLE
+        $Asset = Get-LatestGitHubAsset -Repository 'ryanoasis/nerd-fonts' -AssetName 'FiraCode.zip'
+    #>
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
         [string]$Repository,
         [string]$AssetName,
-        [string]$AssetPattern
+        [string]$AssetPattern,
+        [int]$MaxRetries = 1
     )
-    $ApiUrl = "https://api.github.com/repos/$Repository/releases/latest"
-    $Release = Invoke-RestMethod -Uri $ApiUrl -Headers @{'User-Agent' = 'WindowsSetup'} -ErrorAction Stop
-    $Asset = $Null
-    if ($AssetName) {
-        $Asset = $Release.assets | Where-Object name -eq $AssetName | Select-Object -First 1
-    } elseif ($AssetPattern) {
-        $Asset = $Release.assets | Where-Object { $_.name -like $AssetPattern } | Select-Object -First 1
+    $Headers = @{ 'User-Agent' = 'WindowsSetup' }
+    if (-not [string]::IsNullOrEmpty($Env:GITHUB_TOKEN)) {
+        $Headers['Authorization'] = "token $Env:GITHUB_TOKEN"
     }
-    if (-not $Asset) {
-        $PatternUsed = if ($AssetName) { $AssetName } else { $AssetPattern }
-        throw "GitHub release asset was not found: $Repository/$PatternUsed"
-    }
-    [pscustomobject]@{
-        Url = $Asset.browser_download_url
-        Sha256 = if ($Asset.digest -match '^sha256:([a-f0-9]{64})$') {
-            $Matches[1]
-        } else {
-            $Null
+    $Attempt = 0
+    while ($True) {
+        try {
+            $Release = Invoke-RestMethod `
+                -Uri "https://api.github.com/repos/$Repository/releases/latest" `
+                -Headers $Headers `
+                -ErrorAction Stop
+            $Asset = $Null
+            if ($AssetName) {
+                $Asset = $Release.assets | Where-Object name -eq $AssetName | Select-Object -First 1
+            } elseif ($AssetPattern) {
+                $Asset = $Release.assets | Where-Object { $_.name -like $AssetPattern } | Select-Object -First 1
+            }
+            if (-not $Asset) {
+                $Wanted = if ($AssetName) { $AssetName } else { $AssetPattern }
+                throw "GitHub release asset was not found: $Repository/$Wanted"
+            }
+            return [pscustomobject]@{
+                Url = $Asset.browser_download_url
+                Sha256 = if ($Asset.digest -match '^sha256:([a-f0-9]{64})$') { $Matches[1] } else { $Null }
+            }
+        } catch {
+            $Attempt++
+            if ($_.Exception.Message -match 'rate limit' -and $Attempt -le $MaxRetries) {
+                Write-SetupLog -Msg 'GitHub rate limit hit, retrying after 60 seconds...' -Type 'WARN'
+                Start-Sleep -Seconds 60
+                continue
+            }
+            throw "GitHub API request failed: $($_.Exception.Message)"
         }
     }
 }
 
+#endregion
+
+#region System helpers
+
 function Restart-ExplorerShell {
-    Get-Process -Name 'explorer' -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction Stop }
-    Start-Process -FilePath (Join-Path $Env:WINDIR 'explorer.exe') -ArgumentList '/factory' -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    <#
+    .SYNOPSIS
+        Restarts the Explorer shell without opening a window.
+    .DESCRIPTION
+        Stops all explorer processes and starts explorer.exe hidden with the
+        /factory switch so pending taskbar/registry changes apply.
+    .EXAMPLE
+        Restart-ExplorerShell
+    #>
+    [CmdletBinding()]
+    param ()
+    Get-Process -Name 'explorer' -ErrorAction SilentlyContinue |
+        ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction Stop }
+    Start-Process `
+        -FilePath (Join-Path $Env:WINDIR 'explorer.exe') `
+        -ArgumentList '/factory' `
+        -WindowStyle Hidden `
+        -ErrorAction Stop | Out-Null
 }
 
 function Set-SymbolicLink {
+    <#
+    .SYNOPSIS
+        Creates a file symbolic link, replacing any existing target.
+    .DESCRIPTION
+        Creates the target's parent directory when missing and verifies the
+        source file exists before linking.
+    .PARAMETER Source
+        Existing file to link to.
+    .PARAMETER Target
+        Link path to create.
+    .EXAMPLE
+        Set-SymbolicLink -Source $Src -Target $Dst
+    #>
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
@@ -238,5 +472,49 @@ function Set-SymbolicLink {
     if ($TargetItem) {
         Remove-Item -LiteralPath $Target -Force -ErrorAction Stop
     }
+    $ParentDir = Split-Path -Parent $Target
+    if (-not (Test-Path $ParentDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $ParentDir | Out-Null
+    }
+    if (-not (Test-Path $Source -PathType Leaf)) {
+        throw "Source file does not exist: $Source"
+    }
     New-Item -ItemType SymbolicLink -Path $Target -Target $Source -ErrorAction Stop | Out-Null
 }
+
+function Set-RegistryValue {
+    <#
+    .SYNOPSIS
+        Sets a registry value, logging a warning instead of throwing on failure.
+    .DESCRIPTION
+        Best-effort wrapper around Set-ItemProperty for non-critical settings.
+    .PARAMETER Path
+        Registry key path, e.g. 'HKCU:\Software\...\Advanced'.
+    .PARAMETER Name
+        Value name. Use '(default)' for the default value.
+    .PARAMETER Value
+        Value to set.
+    .PARAMETER Type
+        Registry value type: String, DWord, Binary, etc.
+    .EXAMPLE
+        Set-RegistryValue -Path $Key -Name 'TaskbarAl' -Value 0 -Type DWord
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Path,
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [object]$Value,
+        [string]$Type = 'String'
+    )
+    try {
+        Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type $Type -ErrorAction Stop | Out-Null
+    } catch {
+        Write-SetupLog -Msg ('Failed to set registry {0}\"{1}": {2}' -f $Path, $Name, $_.Exception.Message) -Type 'WARN'
+    }
+}
+
+#endregion
