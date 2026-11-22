@@ -94,7 +94,7 @@ irm https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/wind
 -  **Autologon configuration** - Registry keys for automatic login
 -  **Quick Access shortcuts** - Add Startup folder
 -  **Scheduled-task debloat** - Disable selected Windows telemetry and consumer-experience tasks (tasks are kept and can be re-enabled)
--  **App autostart disabled** - Removes Discord, Teams, and other third-party apps from the Run/RunOnce registry keys, Startup folders, and logon-trigger scheduled tasks, marks their StartupApproved entries as disabled, and sets Discord's `OPEN_ON_STARTUP=false` so it does not re-add itself
+-  **App autostart disabled** - Removes Discord, Teams, and other third-party apps from the Run/RunOnce registry keys, Startup folders, and logon-trigger scheduled tasks; blocks their StartupApproved entries (0x03) so re-added Run entries stay off; disables the new Teams startup task (`AppModel\SystemAppData\...\TeamsTfwStartupTask` `State=0`, the documented MSTeams remediation); and sets Discord's `OPEN_ON_STARTUP=false`
 -  **Komorebi themes** - Install full Komorebi and komorebi-bar configs with the custom dark blue/gold theme
 -  **Komorebi supervision** - Register a dedicated Scheduled Task that keeps both `komorebi` and `komorebi-bar` running after logon and restarts the watchdog if it fails
 

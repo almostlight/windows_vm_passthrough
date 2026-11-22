@@ -1346,10 +1346,13 @@ function Remove-AutostartRegistryEntries {
     <#
     .SYNOPSIS
         Removes matching Run/RunOnce entries (per-user, per-machine, 32-bit view).
+    .DESCRIPTION
+        Outputs the names of the removed entries so callers can also block
+        them via StartupApproved.
     .PARAMETER Pattern
         Regex matching app names/command lines to remove.
     .EXAMPLE
-        Remove-AutostartRegistryEntries -Pattern $Pattern
+        $Removed = @(Remove-AutostartRegistryEntries -Pattern $Pattern)
     #>
     [CmdletBinding()]
     param (
@@ -1374,6 +1377,7 @@ function Remove-AutostartRegistryEntries {
                 try {
                     Remove-ItemProperty -Path $KeyPath -Name $ValueName -Force -ErrorAction Stop
                     Write-SetupLog -Msg "Removed autostart registry entry '$ValueName' from $KeyPath"
+                    Write-Output $ValueName
                 } catch {
                     Write-SetupLog -Msg "Could not remove autostart registry entry '$ValueName' from ${KeyPath}: $($_.Exception.Message)" -Type 'WARN'
                 }
@@ -1387,16 +1391,22 @@ function Disable-StartupApprovedEntries {
     .SYNOPSIS
         Marks matching StartupApproved entries as disabled (0x03).
     .DESCRIPTION
-        Prevents apps from silently re-enabling their autostart entries.
+        Prevents apps from silently re-enabling their autostart entries. Also
+        creates disabled (0x03) StartupApproved\Run entries for -RunValueNames,
+        so apps that re-add their Run entry later (e.g. Teams) stay blocked.
     .PARAMETER Pattern
         Regex matching entry names to disable.
+    .PARAMETER RunValueNames
+        Run value names to block in StartupApproved\Run even when no entry
+        exists yet.
     .EXAMPLE
-        Disable-StartupApprovedEntries -Pattern $Pattern
+        Disable-StartupApprovedEntries -Pattern $Pattern -RunValueNames $Removed
     #>
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
-        [string]$Pattern
+        [string]$Pattern,
+        [string[]]$RunValueNames = @()
     )
     $StartupApprovedPaths = @(
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run',
@@ -1414,6 +1424,55 @@ function Disable-StartupApprovedEntries {
             Write-SetupLog -Msg "Marked StartupApproved entry '$ValueName' as disabled in $ApprovedPath"
         }
     }
+
+    # Ensure known Run value names stay disabled even if the app re-adds them
+    $RunApprovedPath = $StartupApprovedPaths[0]
+    if ($RunValueNames.Count -gt 0 -and (Test-Path -Path $RunApprovedPath)) {
+        $ApprovedKey = Get-Item -Path $RunApprovedPath
+        foreach ($ValueName in ($RunValueNames | Select-Object -Unique)) {
+            if ([String]::IsNullOrEmpty($ValueName)) { continue }
+            $Existing = $ApprovedKey.GetValue($ValueName, $Null)
+            if ($Existing -is [byte[]] -and $Existing.Length -gt 0 -and $Existing[0] -eq 0x03) { continue }
+            $Bytes = if ($Existing -is [byte[]] -and $Existing.Length -ge 12) { [byte[]]$Existing } else { [byte[]]::new(12) }
+            $Bytes[0] = 0x03
+            Set-ItemProperty -Path $RunApprovedPath -Name $ValueName -Value $Bytes -Type Binary -Force -ErrorAction SilentlyContinue
+            Write-SetupLog -Msg "Blocked StartupApproved Run entry '$ValueName' (0x03) so it cannot be re-enabled"
+        }
+    }
+}
+
+function Disable-TeamsStartupTask {
+    <#
+    .SYNOPSIS
+        Disables the new Microsoft Teams startup task (TeamsTfwStartupTask).
+    .DESCRIPTION
+        New Teams autostart is controlled by the per-package AppModel
+        SystemAppData key 'TeamsTfwStartupTask' (State=2 means enabled).
+        Setting State=0 (plus LastDisabledTime) stops Teams from launching at
+        login and from re-adding its Run entry. This is the documented
+        Intune remediation for MSTeams_8wekyb3d8bbwe.
+    .EXAMPLE
+        Disable-TeamsStartupTask
+    #>
+    [CmdletBinding()]
+    param ()
+    $BasePath = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData'
+    if (-not (Test-Path -Path $BasePath)) { return }
+    $Epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    Get-ChildItem -Path $BasePath -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -match '(?i)teams' } |
+        ForEach-Object {
+            $TaskKeyPath = Join-Path $_.PSPath 'TeamsTfwStartupTask'
+            if (-not (Test-Path -Path $TaskKeyPath)) { return }
+            $Key = Get-Item -Path $TaskKeyPath
+            if ($Key.GetValue('State') -eq 0) {
+                Write-SetupLog -Msg "Teams startup task already disabled: $($_.PSChildName)\TeamsTfwStartupTask"
+                return
+            }
+            Set-ItemProperty -Path $TaskKeyPath -Name 'State' -Value 0 -Type DWord -Force -ErrorAction Stop
+            Set-ItemProperty -Path $TaskKeyPath -Name 'LastDisabledTime' -Value $Epoch -Type DWord -Force -ErrorAction Stop
+            Write-SetupLog -Msg "Disabled Teams startup task: $($_.PSChildName)\TeamsTfwStartupTask (State=0)"
+        }
 }
 
 function Remove-StartupFolderItems {
@@ -1532,17 +1591,22 @@ function Disable-AppAutostart {
     .DESCRIPTION
         Removes matching Run/RunOnce registry entries, Startup folder items,
         and logon-trigger scheduled tasks; disables matching StartupApproved
-        entries; and turns off Discord's own open-on-startup setting.
+        entries (creating blocks for re-added Run entries); disables the new
+        Teams startup task; and turns off Discord's own open-on-startup
+        setting.
     .EXAMPLE
         Disable-AppAutostart
     #>
     [CmdletBinding()]
     param ()
     $Pattern = Get-AutostartPatternRegex
-    Remove-AutostartRegistryEntries -Pattern $Pattern
-    Disable-StartupApprovedEntries -Pattern $Pattern
+    $RemovedNames = @(Remove-AutostartRegistryEntries -Pattern $Pattern)
+    # Teams re-adds its Run entry on launch; block the known names permanently
+    $RemovedNames += @('Teams', 'MSTeams', 'com.squirrel.Teams.Teams')
+    Disable-StartupApprovedEntries -Pattern $Pattern -RunValueNames $RemovedNames
     Remove-StartupFolderItems -Pattern $Pattern
     Disable-AppLogonTasks -Pattern $Pattern
+    Disable-TeamsStartupTask
     Set-DiscordOpenOnStartupDisabled
     Write-SetupLog -Msg 'Disabled autostart for Discord, Teams, and other third-party apps'
 }
@@ -1642,6 +1706,24 @@ function Invoke-FinalVerification {
             Name = 'Komorebi watchdog task registered'
             Test = {
                 $Null -ne (Get-ScheduledTask -TaskName 'Komorebi Process Watchdog' -ErrorAction Stop)
+            }
+        }
+        @{
+            Name = 'Teams startup task disabled'
+            Test = {
+                try {
+                    $Base = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData'
+                    if (-not (Test-Path -Path $Base)) { return $True }
+                    $Enabled = Get-ChildItem -Path $Base -Force -ErrorAction SilentlyContinue |
+                        Where-Object { $_.PSChildName -match '(?i)teams' } |
+                        ForEach-Object { Join-Path $_.PSPath 'TeamsTfwStartupTask' } |
+                        Where-Object { Test-Path -Path $_ } |
+                        ForEach-Object { (Get-Item -Path $_).GetValue('State') } |
+                        Where-Object { $_ -ne 0 }
+                    return @($Enabled).Count -eq 0
+                } catch {
+                    return $False
+                }
             }
         }
         @{
