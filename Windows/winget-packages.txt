@@ -53,7 +53,7 @@ OpenWhisperSystems.Signal
 Spotify.Spotify
 Tailscale.Tailscale
 TechPowerUp.NVCleanstall
-CharlesMilette.TranslucentTB
+# CharlesMilette.TranslucentTB
 VideoLAN.VLC
 vim.vim
 # wez.wezterm
