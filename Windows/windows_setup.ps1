@@ -121,7 +121,8 @@ function Start-ElevatedSetup {
         $ElevatedScript,
         (Join-Path $Env:TEMP 'windows-setup-startup.ps1'),
         (Join-Path $Env:TEMP 'SetupFunctions.ps1'),
-        (Join-Path $Env:TEMP 'msys2_setup.ps1')
+        (Join-Path $Env:TEMP 'msys2_setup.ps1'),
+        (Join-Path $Env:TEMP 'winget-packages.txt')
     )
     try {
         if ($PSCommandPath -and (Test-Path $PSCommandPath -PathType Leaf)) {
@@ -130,6 +131,7 @@ function Start-ElevatedSetup {
                 @{ Source = Join-Path $PSScriptRoot 'home\scripts\windows-startup.ps1'; Target = $StagedFiles[1] }
                 @{ Source = Join-Path $PSScriptRoot 'SetupFunctions.ps1'; Target = $StagedFiles[2] }
                 @{ Source = Join-Path $PSScriptRoot 'msys2_setup.ps1'; Target = $StagedFiles[3] }
+                @{ Source = Join-Path $PSScriptRoot 'winget-packages.txt'; Target = $StagedFiles[4] }
             )
             foreach ($File in $LocalFiles) {
                 if (Test-Path $File.Source -PathType Leaf) {
@@ -140,6 +142,7 @@ function Start-ElevatedSetup {
             Get-File -Url $Script:ScriptUrl -Out $ElevatedScript
             Get-RawRepositoryFile -RelativePath 'Windows/SetupFunctions.ps1' -Out $StagedFiles[2]
             Get-RawRepositoryFile -RelativePath 'Windows/msys2_setup.ps1' -Out $StagedFiles[3]
+            Get-RawRepositoryFile -RelativePath 'Windows/winget-packages.txt' -Out $StagedFiles[4]
         }
 
         $Shell = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
@@ -644,7 +647,13 @@ function Install-Packages {
     )
 
     try {
-        Get-RawRepositoryFile -RelativePath 'Windows/winget-packages.txt' -Out $PackageList -WorkPath $Script:WorkPath
+        # Prefer the local repository copy (raw download 404s when the repo is private)
+        $LocalPackageList = Resolve-CompanionScript -Name 'winget-packages.txt'
+        if ($LocalPackageList) {
+            Copy-Item $LocalPackageList $PackageList -Force
+        } else {
+            Get-RawRepositoryFile -RelativePath 'Windows/winget-packages.txt' -Out $PackageList -WorkPath $Script:WorkPath
+        }
 
         $AllRecommendedPackages = Get-Content $PackageList |
             ForEach-Object { $_.Trim() } |
@@ -709,21 +718,24 @@ function Invoke-Msys2Setup {
 
     Write-SetupLog -Msg 'Invoking MSYS2 setup script...'
     $Msys2Log = Join-Path $Script:ScriptsPath 'msys2_setup_from_main.log'
+    $Msys2ErrLog = Join-Path $Script:ScriptsPath 'msys2_setup_from_main.err.log'
     $Process = Start-Process -FilePath 'pwsh' `
         -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$Msys2SetupScript`"" `
-        -Wait -PassThru -RedirectStandardOutput $Msys2Log -RedirectStandardError $Msys2Log -NoNewWindow
+        -Wait -PassThru -RedirectStandardOutput $Msys2Log -RedirectStandardError $Msys2ErrLog -NoNewWindow
 
     if ($Process.ExitCode -ne 0) {
         Write-SetupLog -Msg "MSYS2 setup script failed with exit code $($Process.ExitCode)" -Type 'ERROR'
-        if (Test-Path $Msys2Log) {
-            $ErrorContent = Get-Content $Msys2Log -Tail 20
-            Write-SetupLog -Msg "MSYS2 setup last 20 lines of output: $($ErrorContent -join '; ')" -Type 'ERROR'
+        foreach ($LogFile in @($Msys2Log, $Msys2ErrLog)) {
+            if (Test-Path $LogFile) {
+                $ErrorContent = Get-Content $LogFile -Tail 20
+                Write-SetupLog -Msg "MSYS2 setup last 20 lines of $LogFile`: $($ErrorContent -join '; ')" -Type 'ERROR'
+            }
         }
         throw 'MSYS2 setup failed'
     }
 
     Write-SetupLog -Msg 'MSYS2 setup completed successfully' -Type 'SUCCESS'
-    Remove-Item $Msys2Log -Force -ErrorAction SilentlyContinue
+    Remove-Item $Msys2Log, $Msys2ErrLog -Force -ErrorAction SilentlyContinue
 }
 
 function Install-Vimrc {
@@ -1713,8 +1725,8 @@ function Invoke-FinalVerification {
             Name = 'Hyper-V enabled'
             Test = {
                 try {
-                    $State = (Get-WindowsOptionalFeature -Online -FeatureName 'Microsoft-Hyper-V' -ErrorAction Stop).State
-                    return $State -eq 'Enabled' -or $State -eq 'EnablePending'
+                    $State = Get-WindowsFeatureState -FeatureName 'Microsoft-Hyper-V'
+                    return $State -match '(?i)^(Enabled|Enable Pending)'
                 } catch {
                     return $False
                 }

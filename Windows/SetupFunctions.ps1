@@ -517,6 +517,35 @@ function Set-RegistryValue {
     }
 }
 
+function Get-WindowsFeatureState {
+    <#
+    .SYNOPSIS
+        Returns the state of an online Windows optional feature via dism.exe.
+    .DESCRIPTION
+        Uses the dism.exe CLI instead of Get-WindowsOptionalFeature because the
+        DISM WMI provider class is not registered on some machines, which makes
+        the cmdlet fail with 'Class not registered'. Requires elevation.
+    .PARAMETER FeatureName
+        Feature name, e.g. 'Microsoft-Hyper-V'.
+    .EXAMPLE
+        $State = Get-WindowsFeatureState -FeatureName 'Microsoft-Hyper-V'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$FeatureName
+    )
+    $Output = & dism.exe /online /get-featureinfo /featurename:$FeatureName 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw "dism get-featureinfo failed for $FeatureName with exit code $LASTEXITCODE"
+    }
+    $Match = [regex]::Match($Output, '(?im)^\s*State\s*:\s*(.+?)\s*$')
+    if (-not $Match.Success) {
+        throw "Could not parse dism state for $FeatureName"
+    }
+    return $Match.Groups[1].Value
+}
+
 function Enable-HyperV {
     <#
     .SYNOPSIS
@@ -524,9 +553,9 @@ function Enable-HyperV {
     .DESCRIPTION
         Enables Microsoft-Hyper-V-All (hypervisor, platform, and management
         tools), VirtualMachinePlatform, and Microsoft-Windows-Subsystem-Linux
-        with -NoRestart. Skips features that are already enabled. A restart
-        is required for the hypervisor to fully start; the feature state
-        becomes EnablePending until then. Requires elevation.
+        via dism.exe /norestart. Skips features that are already enabled.
+        A restart is required for the hypervisor to fully start. Requires
+        elevation.
     .EXAMPLE
         Enable-HyperV
     #>
@@ -538,13 +567,16 @@ function Enable-HyperV {
         'Microsoft-Windows-Subsystem-Linux'
     )
     foreach ($Feature in $Features) {
-        $State = (Get-WindowsOptionalFeature -Online -FeatureName $Feature -ErrorAction SilentlyContinue).State
-        if ($State -eq 'Enabled' -or $State -eq 'EnablePending') {
-            Write-SetupLog -Msg "Windows feature already enabled: $Feature"
+        $State = Get-WindowsFeatureState -FeatureName $Feature
+        if ($State -match '(?i)^(Enabled|Enable Pending)') {
+            Write-SetupLog -Msg "Windows feature already enabled: $Feature ($State)"
             continue
         }
         Write-SetupLog -Msg "Enabling Windows feature: $Feature"
-        Enable-WindowsOptionalFeature -Online -FeatureName $Feature -All -NoRestart -ErrorAction Stop | Out-Null
+        & dism.exe /online /enable-feature /featurename:$Feature /all /norestart | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "dism could not enable $Feature (exit code $LASTEXITCODE)"
+        }
         Write-SetupLog -Msg "Enabled Windows feature: $Feature (restart required to finish)" -Type 'SUCCESS'
     }
 }
