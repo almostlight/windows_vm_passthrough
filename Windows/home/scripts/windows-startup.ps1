@@ -12,6 +12,15 @@ $autoHotkey = Join-Path $ProgramFiles "AutoHotkey\v2\AutoHotkey.exe"
 $powerToys = Join-Path $env:LOCALAPPDATA "PowerToys\PowerToys.exe"
 $processPriority = [Diagnostics.ProcessPriorityClass]::High
 
+function Test-DisplayDuplication {
+    # In duplicate (mirrored) mode every screen reports the same bounds
+    Add-Type -AssemblyName System.Windows.Forms
+    $Screens = [System.Windows.Forms.Screen]::AllScreens
+    if ($Screens.Count -lt 2) { return $false }
+    $DistinctBounds = @($Screens | ForEach-Object { "$($_.Bounds.X),$($_.Bounds.Y),$($_.Bounds.Width),$($_.Bounds.Height)" } | Select-Object -Unique)
+    return $DistinctBounds.Count -eq 1
+}
+
 if ($BarWatchdog) {
     $bar = Join-Path $ProgramFiles "komorebi\bin\komorebi-bar.exe"
     $barConfigs = @(
@@ -46,7 +55,9 @@ if ($BarWatchdog) {
             }
 
             $barProcesses = @(Get-Process -Name "komorebi-bar" -ErrorAction SilentlyContinue)
-            for ($index = 0; $index -lt $barConfigs.Count; $index++) {
+            # On duplicated displays a second bar would stack on top of the first
+            $desiredBarCount = if (Test-DisplayDuplication) { 1 } else { $barConfigs.Count }
+            for ($index = 0; $index -lt $desiredBarCount; $index++) {
                 if ($barProcesses.Count -le $index) {
                     $barConfig = $barConfigs[$index]
                     if (-not (Test-Path $barConfig -PathType Leaf)) {
@@ -63,6 +74,17 @@ if ($BarWatchdog) {
                 } catch {
                     Write-Error "Could not start komorebi-bar for monitor $index`: $($_.Exception.Message)"
                 }
+                }
+            }
+
+            if ($barProcesses.Count -gt $desiredBarCount) {
+                foreach ($extra in ($barProcesses | Select-Object -Skip $desiredBarCount)) {
+                    try {
+                        Stop-Process -Id $extra.Id -Force -ErrorAction Stop
+                        Write-Warning "Stopped extra komorebi-bar (PID $($extra.Id)); displays are duplicated"
+                    } catch {
+                        Write-Error "Could not stop extra komorebi-bar PID $($extra.Id): $($_.Exception.Message)"
+                    }
                 }
             }
 
