@@ -93,6 +93,7 @@ irm https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/wind
 -  **Windows Defender exclusions** - Exclude automation directory
 -  **Autologon configuration** - Registry keys for automatic login
 -  **Quick Access shortcuts** - Add Startup folder
+-  **Hyper-V enabled by default** - Enables `Microsoft-Hyper-V-All`, `VirtualMachinePlatform`, and `Microsoft-Windows-Subsystem-Linux` with `-NoRestart` (no prompt; a restart finishes activation)
 -  **Scheduled-task debloat** - Disable selected Windows telemetry and consumer-experience tasks (tasks are kept and can be re-enabled)
 -  **App autostart disabled** - Removes Discord, Teams, and other third-party apps from the Run/RunOnce registry keys, Startup folders, and logon-trigger scheduled tasks; blocks their StartupApproved entries (0x03) so re-added Run entries stay off; disables the new Teams startup task (`AppModel\SystemAppData\...\TeamsTfwStartupTask` `State=0`, the documented MSTeams remediation); and sets Discord's `OPEN_ON_STARTUP=false`
 -  **Komorebi themes** - Install full Komorebi and komorebi-bar configs with the custom dark blue/gold theme
@@ -146,8 +147,9 @@ Use `-WhatIf` to collect preferences and print the setup phases without making c
 
 Each normal run creates a timestamped log at
 `%USERPROFILE%\scripts\setup.<timestamp>.log`. The script verifies the input-method
-indicator, taskbar values, keyboard layout, deployed startup script, scheduled
-startup/watchdog tasks, and that no third-party autostart entries remain before finishing. A failed verification is logged as an
+indicator, taskbar values, keyboard layout, Hyper-V state, deployed startup script,
+scheduled startup/watchdog tasks, the Teams startup-task state, and that no
+third-party autostart entries remain before finishing. A failed verification is logged as an
 error and causes the script to return exit code `1`. The repository is cloned
 with Git; there is no ZIP-download fallback.
 

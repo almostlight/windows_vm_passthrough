@@ -9,6 +9,7 @@
     - MSYS2 development environment (via msys2_setup.ps1)
     - Dotfiles and home configuration deployment
     - PowerToys configuration
+    - Hyper-V and WSL platform features enabled by default
     - Optional Fedora WSL installation
     - System and desktop settings, debloat, and third-party autostart removal
 
@@ -1709,6 +1710,17 @@ function Invoke-FinalVerification {
             }
         }
         @{
+            Name = 'Hyper-V enabled'
+            Test = {
+                try {
+                    $State = (Get-WindowsOptionalFeature -Online -FeatureName 'Microsoft-Hyper-V' -ErrorAction Stop).State
+                    return $State -eq 'Enabled' -or $State -eq 'EnablePending'
+                } catch {
+                    return $False
+                }
+            }
+        }
+        @{
             Name = 'Teams startup task disabled'
             Test = {
                 try {
@@ -1811,6 +1823,9 @@ try {
 
     Write-Phase -Name 'PowerToys configuration'
     Invoke-Step -Name 'powertoys' -ScriptBlock { Set-PowerToysConfiguration }
+
+    Write-Phase -Name 'Virtualization'
+    Invoke-Step -Name 'hyper-v' -ScriptBlock { Enable-HyperV }
 
     Write-Phase -Name 'Optional WSL installation'
     Invoke-Step -Name 'fedora-wsl' -ScriptBlock { Install-FedoraWsl -Install:$InstallFedoraWSL }

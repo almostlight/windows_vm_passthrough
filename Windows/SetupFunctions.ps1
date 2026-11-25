@@ -517,4 +517,36 @@ function Set-RegistryValue {
     }
 }
 
+function Enable-HyperV {
+    <#
+    .SYNOPSIS
+        Enables the Hyper-V feature (plus WSL platform features) by default.
+    .DESCRIPTION
+        Enables Microsoft-Hyper-V-All (hypervisor, platform, and management
+        tools), VirtualMachinePlatform, and Microsoft-Windows-Subsystem-Linux
+        with -NoRestart. Skips features that are already enabled. A restart
+        is required for the hypervisor to fully start; the feature state
+        becomes EnablePending until then. Requires elevation.
+    .EXAMPLE
+        Enable-HyperV
+    #>
+    [CmdletBinding()]
+    param ()
+    $Features = @(
+        'Microsoft-Hyper-V-All'
+        'VirtualMachinePlatform'
+        'Microsoft-Windows-Subsystem-Linux'
+    )
+    foreach ($Feature in $Features) {
+        $State = (Get-WindowsOptionalFeature -Online -FeatureName $Feature -ErrorAction SilentlyContinue).State
+        if ($State -eq 'Enabled' -or $State -eq 'EnablePending') {
+            Write-SetupLog -Msg "Windows feature already enabled: $Feature"
+            continue
+        }
+        Write-SetupLog -Msg "Enabling Windows feature: $Feature"
+        Enable-WindowsOptionalFeature -Online -FeatureName $Feature -All -NoRestart -ErrorAction Stop | Out-Null
+        Write-SetupLog -Msg "Enabled Windows feature: $Feature (restart required to finish)" -Type 'SUCCESS'
+    }
+}
+
 #endregion
