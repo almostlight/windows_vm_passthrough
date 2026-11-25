@@ -46,6 +46,7 @@
 "manage_rules": [
   { "kind": "Class", "id": "SunAwtFrame" },
   { "kind": "Class", "id": "OpusApp" },
+  { "kind": "Class", "id": "XLMAIN" },
   { "kind": "Exe", "id": "MATLAB.exe" }
 ],
 "float_rules": [
