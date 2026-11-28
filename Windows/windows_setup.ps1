@@ -10,6 +10,7 @@
     - Dotfiles and home configuration deployment
     - PowerToys configuration
     - Hyper-V and WSL platform features enabled by default
+    - Wireless Display and XPS Viewer features on full installation
     - Optional Fedora WSL installation
     - System and desktop settings, debloat, and third-party autostart removal
 
@@ -879,6 +880,51 @@ function Install-FedoraWsl {
         throw "Fedora WSL installation failed with exit code $LASTEXITCODE"
     }
     Write-SetupLog -Msg 'Fedora installed on WSL successfully'
+}
+
+#endregion
+
+#region Optional Windows features
+
+function Enable-OptionalWindowsFeatures {
+    <#
+    .SYNOPSIS
+        Enables the Wireless Display and XPS Viewer features on full installs.
+    .DESCRIPTION
+        Enables the WirelessDisplay and XPS-Viewer optional features via
+        dism.exe /norestart when the full installation option was selected.
+        Skips features that are already enabled. A restart is required to
+        finish enabling. Requires elevation.
+    .PARAMETER Install
+        Whether the full installation option was selected.
+    .EXAMPLE
+        Enable-OptionalWindowsFeatures -Install
+    #>
+    [CmdletBinding()]
+    param (
+        [switch]$Install
+    )
+    if (-not $Install) {
+        Write-SetupLog -Msg 'Skipping Wireless Display and XPS Viewer installation (full installation not selected)'
+        return
+    }
+    $Features = @(
+        'WirelessDisplay'
+        'XPS-Viewer'
+    )
+    foreach ($Feature in $Features) {
+        $State = Get-WindowsFeatureState -FeatureName $Feature
+        if ($State -match '(?i)^(Enabled|Enable Pending)') {
+            Write-SetupLog -Msg "Windows feature already enabled: $Feature ($State)"
+            continue
+        }
+        Write-SetupLog -Msg "Enabling Windows feature: $Feature"
+        & dism.exe /online /enable-feature /featurename:$Feature /all /norestart | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "dism could not enable $Feature (exit code $LASTEXITCODE)"
+        }
+        Write-SetupLog -Msg "Enabled Windows feature: $Feature (restart required to finish)" -Type 'SUCCESS'
+    }
 }
 
 #endregion
@@ -1838,6 +1884,9 @@ try {
 
     Write-Phase -Name 'Virtualization'
     Invoke-Step -Name 'hyper-v' -ScriptBlock { Enable-HyperV }
+
+    Write-Phase -Name 'Optional Windows features'
+    Invoke-Step -Name 'wireless-display-and-xps-viewer' -ScriptBlock { Enable-OptionalWindowsFeatures -Install:$InstallAllRecommendedPackages }
 
     Write-Phase -Name 'Optional WSL installation'
     Invoke-Step -Name 'fedora-wsl' -ScriptBlock { Install-FedoraWsl -Install:$InstallFedoraWSL }
