@@ -27,6 +27,17 @@ CapsLock::Send "{Esc}"
 ; More complex scripts
 ;======================
 
+; Press Ctrl + Alt + T to toggle Windows & Word Dark/Light theme
+^!t:: {
+    keyPath := "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+    current := RegRead(keyPath, "AppsUseLightTheme", 1)
+    newVal := current ? 0 : 1
+    RegWrite(newVal, "REG_DWORD", keyPath, "AppsUseLightTheme")
+    RegWrite(newVal, "REG_DWORD", keyPath, "SystemUseLightTheme")
+    ; Notify open apps (including Word) to update immediately
+    DllCall("SendMessageTimeout", "Ptr", 0xFFFF, "UInt", 0x001A, "Ptr", 0, "Str", "ImmersiveColorSet", "UInt", 0x0002, "UInt", 5000, "Ptr*", 0)
+}
+
 ; Extract archive using 7-Zip CLI
 #+a::{
     try {
