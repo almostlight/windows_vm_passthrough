@@ -11,6 +11,7 @@
     - PowerToys configuration
     - Hyper-V and WSL platform features enabled by default
     - Wireless Display and XPS Viewer features on full installation
+    - OpenVPN GUI autostart and reconnect on full installation
     - Optional Fedora WSL installation
     - System and desktop settings, debloat, and third-party autostart removal
 
@@ -1399,7 +1400,7 @@ function Disable-TelemetryScheduledTasks {
 }
 
 #endregion
-#region Autostart removal
+#region Autostart management
 
 function Remove-AutostartRegistryEntries {
     <#
@@ -1670,6 +1671,82 @@ function Disable-AppAutostart {
     Write-SetupLog -Msg 'Disabled autostart for Discord, Teams, and other third-party apps'
 }
 
+function Enable-OpenVpnAutostart {
+    <#
+    .SYNOPSIS
+        Starts OpenVPN GUI at logon and reconnects the VPN by default.
+    .DESCRIPTION
+        Adds a per-user Run entry for openvpn-gui.exe with --connect pointing
+        at the first available .ovpn profile, so the GUI connects (and, on
+        GUI 11.34+, reconnects previously active connections) when it starts.
+        The entry is marked enabled in StartupApproved so Windows does not
+        list it as disabled. Runs only when the full installation option was
+        selected; 'OpenVPN' is also excluded from the autostart-strip pattern
+        in that case. Requires OpenVPN to be installed.
+    .PARAMETER Install
+        Whether the full installation option was selected.
+    .EXAMPLE
+        Enable-OpenVpnAutostart -Install
+    #>
+    [CmdletBinding()]
+    param (
+        [switch]$Install
+    )
+    if (-not $Install) {
+        Write-SetupLog -Msg 'Skipping OpenVPN autostart configuration (full installation not selected)'
+        return
+    }
+
+    $OpenVpnRoot = $Null
+    foreach ($KeyPath in @('HKLM:\SOFTWARE\OpenVPN', 'HKLM:\SOFTWARE\WOW6432Node\OpenVPN')) {
+        $RootValue = (Get-Item -Path $KeyPath -ErrorAction SilentlyContinue).GetValue('')
+        if ($RootValue) {
+            $OpenVpnRoot = $RootValue
+            break
+        }
+    }
+    if (-not $OpenVpnRoot) {
+        $OpenVpnRoot = Join-Path ${Env:ProgramFiles} 'OpenVPN'
+    }
+    $GuiExe = Join-Path $OpenVpnRoot 'bin\openvpn-gui.exe'
+    if (-not (Test-Path $GuiExe -PathType Leaf)) {
+        Write-SetupLog -Msg "OpenVPN GUI not found at $GuiExe, skipping OpenVPN autostart configuration" -Type 'WARN'
+        return
+    }
+
+    # Auto-connect the first profile found; the GUI reconnects it on start
+    $ProfileDirs = @(
+        (Join-Path $Env:USERPROFILE 'OpenVPN\config'),
+        (Join-Path $OpenVpnRoot 'config')
+    )
+    $Profile = $Null
+    foreach ($ProfileDir in $ProfileDirs) {
+        if (Test-Path $ProfileDir -PathType Container) {
+            $Profile = Get-ChildItem -Path $ProfileDir -File -Filter '*.ovpn' -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            if ($Profile) { break }
+        }
+    }
+
+    $Command = "`"$GuiExe`""
+    if ($Profile) {
+        $Command += " --connect `"$($Profile.FullName)`""
+    }
+
+    $RunPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    New-ItemProperty -Path $RunPath -Name 'OpenVPN GUI' -Value $Command -PropertyType String -Force | Out-Null
+    Write-SetupLog -Msg "Added autostart entry 'OpenVPN GUI' = $Command"
+
+    # Mark the entry as enabled (0x02) so Windows does not list it as disabled
+    $ApprovedPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+    if (Test-Path -Path $ApprovedPath) {
+        $Bytes = [byte[]]::new(12)
+        $Bytes[0] = 0x02
+        Set-ItemProperty -Path $ApprovedPath -Name 'OpenVPN GUI' -Value $Bytes -Type Binary -Force -ErrorAction SilentlyContinue
+        Write-SetupLog -Msg "Marked StartupApproved entry 'OpenVPN GUI' as enabled"
+    }
+}
+
 #endregion
 
 #region Startup and verification
@@ -1833,6 +1910,18 @@ function Invoke-FinalVerification {
                 }
             }
         }
+        @{
+            Name = 'OpenVPN autostart entry present (full installation only)'
+            Test = {
+                if (-not $Script:InstallAllRecommendedPackages) { return $True }
+                try {
+                    $Value = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'OpenVPN GUI' -ErrorAction Stop
+                    return -not [String]::IsNullOrEmpty($Value)
+                } catch {
+                    return $False
+                }
+            }
+        }
     )
 
     $FailedChecks = [System.Collections.Generic.List[string]]::new()
@@ -1870,6 +1959,11 @@ try {
     Write-SetupLog -Msg 'Collecting user preferences...'
     $InstallAllRecommendedPackages = Read-YesNoChoice -Prompt 'Install all recommended packages? [y/N] (Choosing N installs only strictly necessary packages)'
     $InstallFedoraWSL = Read-YesNoChoice -Prompt 'Install the latest Fedora on WSL? [y/N]'
+    if ($InstallAllRecommendedPackages) {
+        # Full installation keeps OpenVPN autostart instead of stripping it
+        $Script:AutostartAppPatterns = @($Script:AutostartAppPatterns | Where-Object { $_ -ne 'OpenVPN' })
+        Write-SetupLog -Msg 'Full installation selected: OpenVPN will autostart and reconnect at logon'
+    }
     Write-SetupLog -Msg 'User preferences collected. Starting provisioning...'
 
     Write-Phase -Name 'Package manager and fonts'
@@ -1902,6 +1996,7 @@ try {
     Invoke-Step -Name 'debloat' -ScriptBlock { Remove-BloatwareApps }
     Invoke-Step -Name 'scheduled-task-debloat' -ScriptBlock { Disable-TelemetryScheduledTasks }
     Invoke-Step -Name 'disable-app-autostart' -ScriptBlock { Disable-AppAutostart }
+    Invoke-Step -Name 'openvpn-autostart' -ScriptBlock { Enable-OpenVpnAutostart -Install:$InstallAllRecommendedPackages }
     Invoke-Step -Name 'startup-and-restart-explorer' -ScriptBlock { Invoke-StartupAndRestartExplorer }
 
     Invoke-FinalVerification
