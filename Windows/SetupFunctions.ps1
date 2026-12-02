@@ -546,6 +546,32 @@ function Get-WindowsFeatureState {
     return $Match.Groups[1].Value
 }
 
+function Get-WindowsFeatureStateMap {
+    <#
+    .SYNOPSIS
+        Returns a map of all online Windows optional features to their state.
+    .DESCRIPTION
+        Uses a single dism.exe /get-features call instead of one
+        /get-featureinfo call per feature. Features not present on the system
+        build are simply absent from the map. Requires elevation.
+    .EXAMPLE
+        $States = Get-WindowsFeatureStateMap
+        $States['Microsoft-Hyper-V-All']
+    #>
+    [CmdletBinding()]
+    param ()
+    $Output = (& dism.exe /online /get-features 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "dism get-features failed with exit code $LASTEXITCODE"
+    }
+    $Map = @{}
+    $Pattern = '(?im)^\s*Feature Name\s*:\s*(?<name>.+?)\s*[\r\n]+^\s*State\s*:\s*(?<state>.+?)\s*$'
+    foreach ($Match in [regex]::Matches($Output, $Pattern)) {
+        $Map[$Match.Groups['name'].Value] = $Match.Groups['state'].Value
+    }
+    return $Map
+}
+
 function Enable-HyperV {
     <#
     .SYNOPSIS
@@ -566,8 +592,9 @@ function Enable-HyperV {
         'VirtualMachinePlatform'
         'Microsoft-Windows-Subsystem-Linux'
     )
+    $FeatureStates = Get-WindowsFeatureStateMap
     foreach ($Feature in $Features) {
-        $State = Get-WindowsFeatureState -FeatureName $Feature
+        $State = if ($FeatureStates.ContainsKey($Feature)) { $FeatureStates[$Feature] } else { 'NotPresent' }
         if ($State -match '(?i)^(Enabled|Enable Pending)') {
             Write-SetupLog -Msg "Windows feature already enabled: $Feature ($State)"
             continue

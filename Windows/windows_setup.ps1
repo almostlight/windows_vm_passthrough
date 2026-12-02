@@ -21,6 +21,19 @@
 .PARAMETER WhatIf
     Shows what would be done without making any changes.
 
+.PARAMETER RunStep
+    Internal: when set, runs only the named step (e.g. 'debloat' or
+    'packages') and exits. Used to run steps in second terminals in
+    parallel with the main provisioning flow.
+
+.PARAMETER AllRecommended
+    Internal: passed to -RunStep children so the packages step installs the
+    full recommended set when the full installation option was selected.
+
+.PARAMETER FedoraWSL
+    Internal: passed to -RunStep children so the system-features window also
+    installs Fedora on WSL when that option was selected.
+
 .EXAMPLE
     .\windows_setup.ps1
     Runs the complete Windows setup.
@@ -40,7 +53,10 @@
 
 [CmdletBinding()]
 param (
-    [switch]$WhatIf
+    [switch]$WhatIf,
+    [string]$RunStep,
+    [switch]$AllRecommended,
+    [switch]$FedoraWSL
 )
 
 $ErrorActionPreference = 'Continue'
@@ -175,7 +191,7 @@ if ($SetupFunctionsPath -like (Join-Path $Env:TEMP 'SetupFunctions-*.ps1')) {
     Remove-Item $SetupFunctionsPath -Force -ErrorAction SilentlyContinue
 }
 
-if (-not $WhatIf -and -not (Test-IsAdministrator)) {
+if (-not $WhatIf -and -not $RunStep -and -not (Test-IsAdministrator)) {
     Start-ElevatedSetup
 }
 
@@ -894,8 +910,9 @@ function Enable-OptionalWindowsFeatures {
     .DESCRIPTION
         Enables the WirelessDisplay and XPS-Viewer optional features via
         dism.exe /norestart when the full installation option was selected.
-        Skips features that are already enabled. A restart is required to
-        finish enabling. Requires elevation.
+        Skips features that are already enabled, and skips with a warning
+        any feature that is not available on the current system build.
+        A restart is required to finish enabling. Requires elevation.
     .PARAMETER Install
         Whether the full installation option was selected.
     .EXAMPLE
@@ -913,8 +930,15 @@ function Enable-OptionalWindowsFeatures {
         'WirelessDisplay'
         'XPS-Viewer'
     )
+    # Some features (e.g. WirelessDisplay on newer Windows 11 builds) do not
+    # exist on every system; the state map simply omits those, so skip them.
+    $FeatureStates = Get-WindowsFeatureStateMap
     foreach ($Feature in $Features) {
-        $State = Get-WindowsFeatureState -FeatureName $Feature
+        if (-not $FeatureStates.ContainsKey($Feature)) {
+            Write-SetupLog -Msg "Windows feature not available on this system, skipping: $Feature" -Type 'WARN'
+            continue
+        }
+        $State = $FeatureStates[$Feature]
         if ($State -match '(?i)^(Enabled|Enable Pending)') {
             Write-SetupLog -Msg "Windows feature already enabled: $Feature ($State)"
             continue
@@ -1818,8 +1842,9 @@ function Invoke-FinalVerification {
             Name = 'Polish keyboard layout configured'
             Test = {
                 try {
+                    # Windows may report the tag as 'pl' instead of 'pl-PL'
                     $Polish = Get-WinUserLanguageList |
-                        Where-Object LanguageTag -eq 'pl-PL' |
+                        Where-Object { $_.LanguageTag -match '(?i)^pl(-PL)?$' } |
                         Select-Object -First 1
                     if ($Polish -eq $Null) { return $False }
                     return $Polish.InputMethodTips -contains '0415:00000415'
@@ -1941,13 +1966,128 @@ function Invoke-FinalVerification {
 
 #endregion
 
+#region Background steps
+
+function Start-SetupStepInBackground {
+    <#
+    .SYNOPSIS
+        Starts one setup step in a second PowerShell window.
+    .DESCRIPTION
+        Relaunches this script with -RunStep so the child process executes only
+        the requested step and logs to setup.<runid>.<step>.log. The child
+        inherits elevation from the already-elevated parent, so no UAC prompt
+        appears. Returns the started Process object.
+    .PARAMETER Step
+        Step name to run in the background, e.g. 'debloat' or 'packages'.
+    .PARAMETER AllRecommended
+        Forwarded to the child so the packages/system-features steps install
+        the full recommended set.
+    .PARAMETER FedoraWSL
+        Forwarded to the child so the system-features step also installs
+        Fedora on WSL.
+    .EXAMPLE
+        $Proc = Start-SetupStepInBackground -Step 'debloat'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Step,
+        [switch]$AllRecommended,
+        [switch]$FedoraWSL
+    )
+    $Shell = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+    if (-not $Shell) {
+        $Shell = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
+    }
+    if (-not $Shell) {
+        throw 'Could not find PowerShell to run the background step.'
+    }
+    $Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -RunStep $Step"
+    if ($AllRecommended) {
+        $Arguments += ' -AllRecommended'
+    }
+    if ($FedoraWSL) {
+        $Arguments += ' -FedoraWSL'
+    }
+    Write-SetupLog -Msg "Starting background step '$Step' in a second terminal (pid will follow)"
+    return Start-Process -FilePath $Shell -ArgumentList $Arguments -PassThru
+}
+
+function Test-RequiredPackagesInstalled {
+    <#
+    .SYNOPSIS
+        Checks whether the programs required by later setup steps are installed.
+    .DESCRIPTION
+        Verifies each strictly necessary winget package (MSYS2, PowerToys,
+        komorebi, whkd, AutoHotkey, PowerShell) is present via winget list, so
+        the main flow can skip blocking on the background packages window when
+        everything the remaining steps need is already available.
+    .EXAMPLE
+        if (Test-RequiredPackagesInstalled) { ... }
+    #>
+    [CmdletBinding()]
+    param ()
+    $Required = @(
+        'MSYS2.MSYS2'
+        'Microsoft.PowerToys'
+        'LGUG2Z.komorebi'
+        'LGUG2Z.whkd'
+        'AutoHotkey.AutoHotkey'
+        'Microsoft.PowerShell'
+    )
+    # One winget list call for all IDs instead of one call per package
+    $Output = winget list --accept-source-agreements --disable-interactivity 2>$Null | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        Write-SetupLog -Msg "winget list failed with exit code $LASTEXITCODE, assuming required programs are missing" -Type 'WARN'
+        return $False
+    }
+    $Missing = @($Required | Where-Object { $Output -notmatch [Regex]::Escape($_) })
+    if ($Missing.Count -gt 0) {
+        Write-SetupLog -Msg ("Required programs not installed yet: {0}" -f ($Missing -join ', '))
+        return $False
+    }
+    Write-SetupLog -Msg 'All programs required by the remaining steps are already installed' -Type 'SUCCESS'
+    return $True
+}
+
+function Wait-SetupBackgroundStep {
+    <#
+    .SYNOPSIS
+        Waits for a background setup step process and fails on non-zero exit.
+    .DESCRIPTION
+        Blocks until the process exits, then throws when the exit code is
+        non-zero so Invoke-Step records the failure in $Script:HadErrors.
+    .PARAMETER Process
+        Process returned by Start-SetupStepInBackground.
+    .PARAMETER Step
+        Step name, used in log messages.
+    .EXAMPLE
+        Wait-SetupBackgroundStep -Process $Proc -Step 'debloat'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory)]
+        [string]$Step
+    )
+    Write-SetupLog -Msg "Waiting for background step '$Step' (pid $($Process.Id)) to finish..."
+    $Process.WaitForExit()
+    if ($Process.ExitCode -ne 0) {
+        throw "Background step '$Step' failed with exit code $($Process.ExitCode); see its log in $Script:ScriptsPath"
+    }
+    Write-SetupLog -Msg "Background step '$Step' completed successfully" -Type 'SUCCESS'
+}
+
+#endregion
+
 #region Main
 
 try {
     $Script:BasePath = [Environment]::GetFolderPath('UserProfile')
     $Script:Downloads = Join-Path $Script:BasePath 'Downloads'
     $Script:ScriptsPath = Join-Path $Script:BasePath 'scripts'
-    $Script:LogPath = Join-Path $Script:ScriptsPath "setup.$Script:SetupRunId.log"
+    $Script:LogPath = Join-Path $Script:ScriptsPath "setup.$Script:SetupRunId$(if ($RunStep) { ".$RunStep" }).log"
 
     if ($WhatIf) {
         Write-SetupLog -Msg 'Provisioning started' -Type 'WHATIF'
@@ -1957,6 +2097,27 @@ try {
     }
 
     Write-SetupLog -Msg 'Starting provisioning'
+
+    if ($RunStep) {
+        Write-SetupLog -Msg "Running single background step: $RunStep"
+        switch ($RunStep) {
+            'debloat' {
+                Invoke-Step -Name 'debloat' -ScriptBlock { Remove-BloatwareApps }
+                Invoke-Step -Name 'scheduled-task-debloat' -ScriptBlock { Disable-TelemetryScheduledTasks }
+            }
+            'packages' { Invoke-Step -Name 'packages' -ScriptBlock { Install-Packages -AllRecommended:$AllRecommended } }
+            'system-features' {
+                Invoke-Step -Name 'fonts' -ScriptBlock { Install-Fonts }
+                Invoke-Step -Name 'hyper-v' -ScriptBlock { Enable-HyperV }
+                Invoke-Step -Name 'wireless-display-and-xps-viewer' -ScriptBlock { Enable-OptionalWindowsFeatures -Install:$AllRecommended }
+                if ($FedoraWSL) {
+                    Invoke-Step -Name 'fedora-wsl' -ScriptBlock { Install-FedoraWsl -Install }
+                }
+            }
+            default { throw "Unknown -RunStep '$RunStep'" }
+        }
+        exit $(if ($Script:HadErrors) { 1 } else { 0 })
+    }
 
     Write-SetupLog -Msg 'Collecting user preferences...'
     $InstallAllRecommendedPackages = Read-YesNoChoice -Prompt 'Install all recommended packages? [y/N] (Choosing N installs only strictly necessary packages)'
@@ -1968,38 +2129,80 @@ try {
     }
     Write-SetupLog -Msg 'User preferences collected. Starting provisioning...'
 
-    Write-Phase -Name 'Package manager and fonts'
+    Write-Phase -Name 'Package manager'
     Invoke-Step -Name 'winget' -ScriptBlock { Install-WingetCli }
-    Invoke-Step -Name 'fonts' -ScriptBlock { Install-Fonts }
-    Invoke-Step -Name 'packages' -ScriptBlock { Install-Packages -AllRecommended:$InstallAllRecommendedPackages }
+
+    # Independent step groups run in their own PowerShell windows in parallel:
+    # packages, debloat, and system features (fonts, Hyper-V, optional Windows
+    # features, optional Fedora WSL). The main flow continues with the
+    # package-dependent steps and waits for the windows before verification.
+    $PackagesProcess = $Null
+    $DebloatProcess = $Null
+    $FeaturesProcess = $Null
+    if ($WhatIf) {
+        Write-SetupLog -Msg 'WHATIF: would start the packages, debloat and system-features steps in second terminals in parallel' -Type 'WHATIF'
+    } elseif ($PSCommandPath -and (Test-Path $PSCommandPath -PathType Leaf)) {
+        $PackagesProcess = Start-SetupStepInBackground -Step 'packages' -AllRecommended:$InstallAllRecommendedPackages
+        $DebloatProcess = Start-SetupStepInBackground -Step 'debloat'
+        $FeaturesProcess = Start-SetupStepInBackground -Step 'system-features' -AllRecommended:$InstallAllRecommendedPackages -FedoraWSL:$InstallFedoraWSL
+    } else {
+        Write-SetupLog -Msg 'No script file to relaunch for the background steps, will run them inline' -Type 'WARN'
+    }
+
+    # Wait for the packages window only when a program the remaining steps need
+    # is still missing; otherwise keep going and wait before final verification
+    if ($PackagesProcess) {
+        if (Test-RequiredPackagesInstalled) {
+            Write-SetupLog -Msg 'RUN: packages (background window) - required programs already available, continuing without blocking; will wait before final verification' -Type 'INFO'
+        } else {
+            Invoke-Step -Name 'packages' -ScriptBlock { Wait-SetupBackgroundStep -Process $PackagesProcess -Step 'packages' }
+        }
+    } else {
+        Invoke-Step -Name 'packages' -ScriptBlock { Install-Packages -AllRecommended:$InstallAllRecommendedPackages }
+    }
+
+    Write-Phase -Name 'Development environment and dotfiles'
     Invoke-Step -Name 'msys2-setup' -ScriptBlock { Invoke-Msys2Setup }
     Invoke-Step -Name 'dotfiles-vimrc' -ScriptBlock { Install-Vimrc }
 
+    Write-Phase -Name 'Home configuration and startup'
+    Invoke-Step -Name 'home-config-and-startup' -ScriptBlock { Deploy-HomeConfiguration }
+
     Write-Phase -Name 'PowerToys configuration'
     Invoke-Step -Name 'powertoys' -ScriptBlock { Set-PowerToysConfiguration }
-
-    Write-Phase -Name 'Virtualization'
-    Invoke-Step -Name 'hyper-v' -ScriptBlock { Enable-HyperV }
-
-    Write-Phase -Name 'Optional Windows features'
-    Invoke-Step -Name 'wireless-display-and-xps-viewer' -ScriptBlock { Enable-OptionalWindowsFeatures -Install:$InstallAllRecommendedPackages }
-
-    Write-Phase -Name 'Optional WSL installation'
-    Invoke-Step -Name 'fedora-wsl' -ScriptBlock { Install-FedoraWsl -Install:$InstallFedoraWSL }
-
-    Write-Phase -Name 'Configuration and startup'
-    Invoke-Step -Name 'home-config-and-startup' -ScriptBlock { Deploy-HomeConfiguration }
 
     Write-Phase -Name 'System and desktop settings'
     Invoke-Step -Name 'rdp' -ScriptBlock { Enable-RemoteDesktop }
     Invoke-Step -Name 'ui-and-komorebi-hotkeys' -ScriptBlock { Set-DesktopUiSettings }
     Invoke-Step -Name 'unpin-taskbar' -ScriptBlock { Clear-TaskbarPins }
     Invoke-Step -Name 'keyboard' -ScriptBlock { Set-PolishKeyboardLayout }
-    Invoke-Step -Name 'debloat' -ScriptBlock { Remove-BloatwareApps }
-    Invoke-Step -Name 'scheduled-task-debloat' -ScriptBlock { Disable-TelemetryScheduledTasks }
     Invoke-Step -Name 'disable-app-autostart' -ScriptBlock { Disable-AppAutostart }
     Invoke-Step -Name 'openvpn-autostart' -ScriptBlock { Enable-OpenVpnAutostart -Install:$InstallAllRecommendedPackages }
+
+    if (-not $FeaturesProcess) {
+        Write-Phase -Name 'Fonts, virtualization and optional features'
+        Invoke-Step -Name 'fonts' -ScriptBlock { Install-Fonts }
+        Invoke-Step -Name 'hyper-v' -ScriptBlock { Enable-HyperV }
+        Invoke-Step -Name 'wireless-display-and-xps-viewer' -ScriptBlock { Enable-OptionalWindowsFeatures -Install:$InstallAllRecommendedPackages }
+        Invoke-Step -Name 'fedora-wsl' -ScriptBlock { Install-FedoraWsl -Install:$InstallFedoraWSL }
+    }
+
+    if ($DebloatProcess) {
+        Invoke-Step -Name 'debloat' -ScriptBlock { Wait-SetupBackgroundStep -Process $DebloatProcess -Step 'debloat' }
+    } else {
+        Invoke-Step -Name 'debloat' -ScriptBlock { Remove-BloatwareApps }
+        Invoke-Step -Name 'scheduled-task-debloat' -ScriptBlock { Disable-TelemetryScheduledTasks }
+    }
+
     Invoke-Step -Name 'startup-and-restart-explorer' -ScriptBlock { Invoke-StartupAndRestartExplorer }
+
+    # Wait for the background windows so verification sees a finished state
+    if ($FeaturesProcess) {
+        Invoke-Step -Name 'system-features' -ScriptBlock { Wait-SetupBackgroundStep -Process $FeaturesProcess -Step 'system-features' }
+    }
+    if ($PackagesProcess -and -not $PackagesProcess.HasExited) {
+        Invoke-Step -Name 'packages-finish' -ScriptBlock { Wait-SetupBackgroundStep -Process $PackagesProcess -Step 'packages' }
+    }
 
     Invoke-FinalVerification
 
