@@ -47,6 +47,7 @@
   { "kind": "Class", "id": "SunAwtFrame" },
   { "kind": "Class", "id": "OpusApp" },
   { "kind": "Class", "id": "XLMAIN" },
+  { "kind": "Exe", "id": "Spotify.exe" },
   { "kind": "Exe", "id": "MATLAB.exe" }
 ],
 "float_rules": [
@@ -55,7 +56,6 @@
   { "kind": "Class", "id": "AutoHotkey" },
   { "kind": "Exe", "id": "SnippingTool.exe" },
   { "kind": "Exe", "id": "AutoHotkeyUX.exe" },
-  { "kind": "Exe", "id": "Spotify.exe" },
   { "kind": "Exe", "id": "YourPhoneAppProxyHost.exe" },
   { "kind": "Exe", "id": "SLDWORKS.exe" },
   { "kind": "Exe", "id": "NordVPN.exe" },
@@ -68,40 +68,24 @@
     {
       "workspaces": [
         {
-          "name": "㊀",
-          "layout": "BSP"
+          "name": "🚀",
+          "layout": "Columns"
         },
         {
-          "name": "㊁",
-          "layout": "BSP"
+          "name": "🛠",
+          "layout": "VerticalStack"
         },
         {
-          "name": "㊂",
-          "layout": "BSP"
+          "name": "🌐",
+          "layout": "VerticalStack"
         },
         {
-          "name": "㊃",
-          "layout": "BSP"
-        }
-      ]
-    },
-    {
-      "workspaces": [
-        {
-          "name": "㊀",
-          "layout": "BSP"
+          "name": "📄",
+          "layout": "VerticalStack"
         },
         {
-          "name": "㊁",
-          "layout": "BSP"
-        },
-        {
-          "name": "㊂",
-          "layout": "BSP"
-        },
-        {
-          "name": "㊃",
-          "layout": "BSP"
+          "name": "♬",
+          "layout": "Columns"
         }
       ]
     }

@@ -984,6 +984,8 @@ function Copy-HomeConfigFiles {
         'scripts\autohotkey\loop_accept.ahk' = 'scripts\autohotkey\loop_accept.ahk'
         'scripts\autohotkey\master.ahk' = 'scripts\autohotkey\master.ahk'
         'scripts\windows-startup.ps1' = 'scripts\windows-startup.ps1'
+        'scripts\open-workspace-apps.ps1' = 'scripts\open-workspace-apps.ps1'
+        'workspace-apps.json' = 'workspace-apps.json'
     }
     $TempStartupScript = Join-Path $Env:TEMP 'windows-setup-startup.ps1'
 

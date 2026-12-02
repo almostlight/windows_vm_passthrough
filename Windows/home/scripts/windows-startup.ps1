@@ -157,4 +157,20 @@ if (-not $masterScriptRunning) {
 
 Set-StartupProcessPriority "AutoHotkey*"
 
+# Open the programs listed in workspace-apps.json in their komorebi workspaces.
+# Detached so logon is not blocked while komorebi and the apps come up.
+$workspaceAppsConfig = Join-Path $BasePath "workspace-apps.json"
+$workspaceAppsScript = Join-Path $BasePath "scripts\open-workspace-apps.ps1"
+if ((Test-Path $workspaceAppsConfig -PathType Leaf) -and (Test-Path $workspaceAppsScript -PathType Leaf)) {
+    try {
+        $systemPowerShell = Join-Path $Env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        Start-Process $systemPowerShell `
+            -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", "`"$workspaceAppsScript`"", "-ConfigPath", "`"$workspaceAppsConfig`"") `
+            -WindowStyle Hidden `
+            -ErrorAction Stop
+    } catch {
+        Write-Error "Could not start the workspace app launcher: $($_.Exception.Message)"
+    }
+}
+
 # taskkill /f /im explorer.exe      # this is buggy    

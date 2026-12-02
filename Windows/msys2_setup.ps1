@@ -93,6 +93,73 @@ function Clear-StalePacmanLock {
     return $staleLocksRemoved
 }
 
+# --- Helper function to make Windows .exe files runnable from MSYS2 shells ---
+function Set-MsysWindowsPathProfile {
+    <#
+    .SYNOPSIS
+        Writes an MSYS2 profile.d script that appends the Windows PATH to the MSYS2 PATH.
+    .DESCRIPTION
+        MSYS2 defaults to MSYS2_PATH_TYPE=minimal, which only exposes the Windows
+        system directories. This writes etc\profile.d\zz-windows-path.sh so every
+        login shell also gets the full Windows PATH (converted to POSIX form with
+        cygpath), making Windows .exe files runnable from the MSYS2 CLI while MSYS2
+        binaries keep precedence.
+    .PARAMETER Msys2Path
+        Root of the MSYS2 installation, e.g. C:\msys64.
+    .PARAMETER WhatIf
+        If specified, only logs what would be written without making changes.
+    .EXAMPLE
+        Set-MsysWindowsPathProfile -Msys2Path 'C:\msys64'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Msys2Path,
+        [switch]$WhatIf
+    )
+
+    $CygpathPath = Join-Path $Msys2Path 'usr\bin\cygpath.exe'
+    $ProfileDir = Join-Path $Msys2Path 'etc\profile.d'
+    $ProfileScript = Join-Path $ProfileDir 'zz-windows-path.sh'
+
+    if (-not (Test-Path $CygpathPath)) {
+        Write-SetupLog -Msg "cygpath not found at $CygpathPath, cannot make Windows .exe files runnable from MSYS2" -Type 'WARN'
+        return
+    }
+
+    $WindowsPath = (@(
+        [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        [Environment]::GetEnvironmentVariable('Path', 'User')
+    ) | Where-Object { $_ }) -join ';'
+
+    $PosixWinPath = (& $CygpathPath '-u' '-p' $WindowsPath | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $PosixWinPath) {
+        Write-SetupLog -Msg "cygpath failed to convert Windows PATH (exit code $LASTEXITCODE)" -Type 'WARN'
+        return
+    }
+
+    $Content = @'
+# Added by msys2_setup.ps1: make Windows .exe files runnable from MSYS2 shells.
+# Appends the Windows PATH (POSIX form) after the MSYS2 paths, so MSYS2 tools
+# keep precedence while Windows tools like winget.exe or notepad.exe resolve.
+_msys2_win_path='__WIN_PATH__'
+case ":${PATH}:" in
+  *":${_msys2_win_path}:"*) ;;
+  *) PATH="${PATH}:${_msys2_win_path}"; export PATH ;;
+esac
+unset _msys2_win_path
+'@ -replace '__WIN_PATH__', $PosixWinPath
+
+    if ($WhatIf) {
+        Write-SetupLog -Msg "WHATIF: would write $ProfileScript appending the Windows PATH to MSYS2 shells" -Type 'WHATIF'
+        return
+    }
+
+    New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
+    Set-Content -Path $ProfileScript -Value $Content -Encoding UTF8
+    Write-SetupLog -Msg "Wrote $ProfileScript - Windows .exe files are now runnable from MSYS2 shells" -Type 'SUCCESS'
+}
+
 
 try {
     $Msys2Path = 'C:\msys64'
@@ -272,6 +339,9 @@ try {
     $Env:Path = $UserPath
 
     Write-SetupLog -Msg 'MSYS2 PATH configuration complete' -Type 'INFO'
+
+    Write-SetupLog -Msg 'Making Windows .exe files runnable from MSYS2 shells...'
+    Set-MsysWindowsPathProfile -Msys2Path $Msys2Path -WhatIf:$WhatIf
     Write-SetupLog -Msg 'Developer environment configured: MSYS2 with Mingw-w64 UCRT toolchain' -Type 'SUCCESS'
 
     Write-SetupLog -Msg 'MSYS2 configuration complete' -Type 'INFO'

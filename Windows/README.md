@@ -98,6 +98,7 @@ irm https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/wind
 -  **App autostart disabled** - Removes Discord, Teams, and other third-party apps from the Run/RunOnce registry keys, Startup folders, and logon-trigger scheduled tasks; blocks their StartupApproved entries (0x03) so re-added Run entries stay off; disables the new Teams startup task (`AppModel\SystemAppData\...\TeamsTfwStartupTask` `State=0`, the documented MSTeams remediation); and sets Discord's `OPEN_ON_STARTUP=false`
 -  **Komorebi themes** - Install full Komorebi and komorebi-bar configs with the custom dark blue/gold theme
 -  **Komorebi supervision** - Register a dedicated Scheduled Task that keeps `komorebi` and one `komorebi-bar` per monitor running after logon (a single bar when displays are duplicated, so bars do not stack) and restarts the watchdog if it fails
+-  **Workspace auto-launch** - At logon, `windows-startup.ps1` runs `scripts\open-workspace-apps.ps1` when `workspace-apps.json` exists in the home directory; it waits for komorebi, then opens each listed program in its named komorebi workspace via `komorebic focus-monitor-workspace` / `move-to-workspace`. Edit `workspace-apps.json` to change the program-to-workspace mapping, run the script manually with `-WhatIf` to preview, or delete the file to disable
 
 ##  Security Considerations
 
