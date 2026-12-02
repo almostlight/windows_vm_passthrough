@@ -160,6 +160,55 @@ unset _msys2_win_path
     Write-SetupLog -Msg "Wrote $ProfileScript - Windows .exe files are now runnable from MSYS2 shells" -Type 'SUCCESS'
 }
 
+# --- Helper function to link the user's .vimrc into the MSYS2 home directory ---
+function Set-MsysVimrc {
+    <#
+    .SYNOPSIS
+        Links the user's .vimrc into the MSYS2 home directory.
+    .DESCRIPTION
+        Creates a symlink at <Msys2Path>\home\<user>\.vimrc pointing to
+        %USERPROFILE%\.vimrc so vim running inside MSYS2 uses the same
+        configuration as on Windows. Falls back to copying the file when the
+        symlink cannot be created (e.g. missing developer mode privileges).
+    .PARAMETER Msys2Path
+        Root of the MSYS2 installation, e.g. C:\msys64.
+    .PARAMETER WhatIf
+        If specified, only logs what would be done without making changes.
+    .EXAMPLE
+        Set-MsysVimrc -Msys2Path 'C:\msys64'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Msys2Path,
+        [switch]$WhatIf
+    )
+
+    $VimrcSource = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.vimrc'
+    $MsysHome = Join-Path $Msys2Path "home\$([Environment]::UserName)"
+    $VimrcTarget = Join-Path $MsysHome '.vimrc'
+
+    if (-not (Test-Path $VimrcSource -PathType Leaf)) {
+        Write-SetupLog -Msg "No .vimrc found at $VimrcSource, skipping MSYS2 vimrc setup" -Type 'WARN'
+        return
+    }
+
+    if ($WhatIf) {
+        Write-SetupLog -Msg "WHATIF: would link $VimrcTarget -> $VimrcSource" -Type 'WHATIF'
+        return
+    }
+
+    New-Item -ItemType Directory -Force -Path $MsysHome | Out-Null
+    try {
+        Set-SymbolicLink -Source $VimrcSource -Target $VimrcTarget
+        Write-SetupLog -Msg "Symlinked $VimrcTarget -> $VimrcSource" -Type 'SUCCESS'
+    } catch {
+        Write-SetupLog -Msg "Symlink failed ($($_.Exception.Message)), copying instead" -Type 'WARN'
+        Copy-Item -Path $VimrcSource -Destination $VimrcTarget -Force
+        Write-SetupLog -Msg "Copied $VimrcSource to $VimrcTarget" -Type 'SUCCESS'
+    }
+}
+
 
 try {
     $Msys2Path = 'C:\msys64'
@@ -342,6 +391,9 @@ try {
 
     Write-SetupLog -Msg 'Making Windows .exe files runnable from MSYS2 shells...'
     Set-MsysWindowsPathProfile -Msys2Path $Msys2Path -WhatIf:$WhatIf
+
+    Write-SetupLog -Msg 'Linking .vimrc into the MSYS2 home directory...'
+    Set-MsysVimrc -Msys2Path $Msys2Path -WhatIf:$WhatIf
     Write-SetupLog -Msg 'Developer environment configured: MSYS2 with Mingw-w64 UCRT toolchain' -Type 'SUCCESS'
 
     Write-SetupLog -Msg 'MSYS2 configuration complete' -Type 'INFO'

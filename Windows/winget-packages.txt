@@ -47,6 +47,7 @@ Ninja-build.Ninja
 OpenRocket.OpenRocket
 OpenVPNTechnologies.OpenVPN
 qBittorrent.qBittorrent
+PDFgear.PDFgear
 #REALiX.HWiNFO
 Rufus.Rufus
 OpenWhisperSystems.Signal
