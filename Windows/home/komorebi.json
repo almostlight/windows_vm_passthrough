@@ -9,6 +9,7 @@
   "border_offset": -1,
   "transparency": false,
   "transparency_alpha": 255,
+  "float_all_children": true,
   "theme": {
     "palette": "Custom",
     "colours": {
@@ -52,6 +53,7 @@
 ],
 "float_rules": [
   { "kind": "Class", "id": "ApplicationFrameWindow" },
+  { "kind": "Class", "id": "TkTopLevel" },
   { "kind": "Class", "id": "AutoHotkeyGUI" },
   { "kind": "Class", "id": "AutoHotkey" },
   { "kind": "Exe", "id": "SnippingTool.exe" },

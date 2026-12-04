@@ -23,6 +23,7 @@ Inkscape.Inkscape
 #Oracle.JDK.21
 Oracle.JDK.26
 #Jellyfin.JellyfinMediaPlayer
+JRSoftware.InnoSetup
 #KeePassXCTeam.KeePassXC
 LGUG2Z.komorebi
 LGUG2Z.whkd
