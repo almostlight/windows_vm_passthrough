@@ -7,6 +7,10 @@ win + shift + e          : logoff
 win + o                  : taskkill /f /im whkd.exe; Start-Process whkd -WindowStyle hidden
 #win + i                  : komorebic toggle-shortcuts
 
+# Launch
+win + return             : wt.exe
+win + shift + return     : wt.exe new-tab wsl.exe
+
 # Window management
 win + q                  : komorebic close
 win + m                  : komorebic toggle-monocle
@@ -65,3 +69,9 @@ win + shift + 6          : komorebic move-to-workspace 5
 win + shift + 7          : komorebic move-to-workspace 6
 win + shift + 8          : komorebic move-to-workspace 7
 win + shift + 9          : komorebic move-to-workspace 8
+
+# Media keys
+lctrl + lalt + up        : (New-Object -ComObject WScript.Shell).SendKeys([char]173)
+lctrl + lalt + down      : (New-Object -ComObject WScript.Shell).SendKeys([char]179)
+lctrl + lalt + left      : (New-Object -ComObject WScript.Shell).SendKeys([char]177)
+lctrl + lalt + right     : (New-Object -ComObject WScript.Shell).SendKeys([char]176)

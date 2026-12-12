@@ -48,14 +48,14 @@
   { "kind": "Class", "id": "SunAwtFrame" },
   { "kind": "Class", "id": "OpusApp" },
   { "kind": "Class", "id": "XLMAIN" },
-  { "kind": "Exe", "id": "Spotify.exe" },
   { "kind": "Exe", "id": "MATLAB.exe" }
 ],
 "float_rules": [
   { "kind": "Class", "id": "ApplicationFrameWindow" },
-  { "kind": "Class", "id": "TkTopLevel" },
+  { "kind": "Class", "id": "TWizardForm" },
   { "kind": "Class", "id": "AutoHotkeyGUI" },
   { "kind": "Class", "id": "AutoHotkey" },
+  { "kind": "Exe", "id": "Spotify.exe" },
   { "kind": "Exe", "id": "SnippingTool.exe" },
   { "kind": "Exe", "id": "AutoHotkeyUX.exe" },
   { "kind": "Exe", "id": "YourPhoneAppProxyHost.exe" },
@@ -65,13 +65,23 @@
   { "kind": "Exe", "id": "Photos.exe" },
   { "kind": "Title", "id": "Figure " }
 ],
-
+"floating_applications": [
+  {
+    "kind": "Title",
+    "id": "^(Nose Cone|Fins|Protuberances|Body Tube|Transition|BoatTail|FinCan|Booster|Launch Site|Mach_Alt|Recovery|Comments|About|OpenRocket Import|Preferences|Select Motor|Stage Motors|Flight Data Entry|Simulation Plots|Aero Plots|Fin Flutter Analysis|Export|OptimizeWt|Run Test)$",
+    "matching_strategy": "Regex"
+  }
+],
   "monitors": [
     {
       "workspaces": [
         {
           "name": "🚀",
-          "layout": "Columns"
+          "layout": "VerticalStack"
+        },
+        {
+          "name": "A",
+          "layout": "VerticalStack"
         },
         {
           "name": "🛠",

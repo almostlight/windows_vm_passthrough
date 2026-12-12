@@ -7,21 +7,11 @@ CapsLock::Send "{Esc}"
 ; Toggle caps with shift+capslk
 +CapsLock::SetCapsLockState !GetKeyState("CapsLock", "T")
 
-#Enter::Run "wt.exe"
-#+Enter::{
-    pwsh := EnvGet("ProgramFiles") "\PowerShell\7\pwsh.exe"
-    if (!FileExist(pwsh))
-        pwsh := "pwsh.exe"
-    Run pwsh
-}
+; win + enter, win + shift + enter and the media keys live in whkdrc
 ; #e::Run "files:"
 #e::Run "explorer.exe"
 #v::Send "#v"
 #q::Send "!{F4}"
-<^<!Up::Send "{Volume_Mute}"
-<^<!Down::Send "{Media_Play_Pause}"
-<^<!Left::Send "{Media_Prev}"
-<^<!Right::Send "{Media_Next}"
 
 ;======================
 ; More complex scripts

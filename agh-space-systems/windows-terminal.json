@@ -1,0 +1,23 @@
+{
+  "name": "AGH Space Systems",
+  "background": "#111F3C",
+  "foreground": "#F9F9F9",
+  "cursorColor": "#FFCE5C",
+  "selectionBackground": "#657694",
+  "black": "#100C04",
+  "red": "#DFAE24",
+  "green": "#FFCE5C",
+  "yellow": "#DFAE24",
+  "blue": "#657694",
+  "purple": "#8D8F8F",
+  "cyan": "#FFCE5C",
+  "white": "#F9F9F9",
+  "brightBlack": "#8D8F8F",
+  "brightRed": "#FFCE5C",
+  "brightGreen": "#FFCE5C",
+  "brightYellow": "#FFCE5C",
+  "brightBlue": "#657694",
+  "brightPurple": "#8D8F8F",
+  "brightCyan": "#F9F9F9",
+  "brightWhite": "#F9F9F9"
+}
