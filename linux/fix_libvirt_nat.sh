@@ -16,10 +16,19 @@ log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
 
 # lukasz ALL=(root) NOPASSWD: /usr/bin/virsh -c qemu:///system
-# Check if running as root
-if [[ $EUID -ne 0 ]]; then
-    log_error "This script must be run as root"
-    # exit 1
+# Run privileged commands directly as root, or through sudo when run as a user
+as_root() {
+    if [[ $EUID -eq 0 ]]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+# Privileged steps need either root or a working sudo
+if [[ $EUID -ne 0 ]] && ! command -v sudo &>/dev/null; then
+    log_error "This script needs root or sudo to change firewall/sysctl settings"
+    exit 1
 fi
 
 # Determine which interface to use
@@ -80,15 +89,15 @@ EOF
     fi
 fi
 
-# Function to check if sudo iptables has NAT rule for subnet
+# Function to check if iptables has a NAT rule for the subnet
 check_nat_for_subnet() {
     local subnet=$1
-    if command -v sudo iptables &>/dev/null; then
-        sudo iptables -t nat -L -n 2>/dev/null | grep -q "$subnet"
+    if command -v iptables &>/dev/null; then
+        as_root iptables -t nat -L -n 2>/dev/null | grep -q "$subnet"
     elif command -v nft &>/dev/null; then
         nft list ruleset 2>/dev/null | grep -q "$subnet"
     else
-        log_error "Neither sudo iptables nor nft found"
+        log_error "Neither iptables nor nft found"
         return 1
     fi
 }
@@ -100,20 +109,20 @@ add_nat_for_subnet() {
     
     log_info "Adding NAT rules for $subnet via $iface..."
     
-    if command -v sudo iptables &>/dev/null; then
+    if command -v iptables &>/dev/null; then
         # Check if rule already exists
-        if ! sudo iptables -t nat -C POSTROUTING -s "$subnet" -j MASQUERADE 2>/dev/null; then
-            sudo iptables -t nat -A POSTROUTING -s "$subnet" -j MASQUERADE
-            log_success "Added sudo iptables NAT rule"
+        if ! as_root iptables -t nat -C POSTROUTING -s "$subnet" -j MASQUERADE 2>/dev/null; then
+            as_root iptables -t nat -A POSTROUTING -s "$subnet" -j MASQUERADE
+            log_success "Added iptables NAT rule"
         else
-            log_info "NAT rule already exists in sudo iptables"
+            log_info "NAT rule already exists in iptables"
         fi
         
         # Add forward rules if needed
-        if ! sudo iptables -C FORWARD -s "$subnet" -j ACCEPT 2>/dev/null; then
-            sudo iptables -I FORWARD 1 -s "$subnet" -j ACCEPT
-            sudo iptables -I FORWARD 1 -d "$subnet" -j ACCEPT
-            log_success "Added sudo iptables FORWARD rules"
+        if ! as_root iptables -C FORWARD -s "$subnet" -j ACCEPT 2>/dev/null; then
+            as_root iptables -I FORWARD 1 -s "$subnet" -j ACCEPT
+            as_root iptables -I FORWARD 1 -d "$subnet" -j ACCEPT
+            log_success "Added iptables FORWARD rules"
         fi
     elif command -v nft &>/dev/null; then
         log_warn "nftables support is basic - you may need to configure manually"
@@ -167,8 +176,10 @@ done
 # Ensure IP forwarding is enabled
 if [[ $(sysctl -n net.ipv4.ip_forward) -eq 0 ]]; then
     log_info "Enabling IP forwarding..."
-    sysctl -w net.ipv4.ip_forward=1
-    echo "net.ipv4.ip_forward=1" >> /etc/sysctl.conf
+    as_root sysctl -w net.ipv4.ip_forward=1
+    if ! grep -q '^net.ipv4.ip_forward=1$' /etc/sysctl.conf 2>/dev/null; then
+        echo "net.ipv4.ip_forward=1" | as_root tee -a /etc/sysctl.conf > /dev/null
+    fi
     log_success "IP forwarding enabled permanently"
 else
     log_info "IP forwarding is already enabled"
@@ -186,12 +197,12 @@ echo ""
 echo "Summary:"
 echo "  - Target interface: $TARGET_IFACE"
 echo "  - IP forwarding: $(sysctl -n net.ipv4.ip_forward)"
-echo "  - Active libvirt networks: $(echo $LIBVIRT_NETS | tr '\n' ' ')"
+echo "  - Active libvirt networks: $(echo "$LIBVIRT_NETS" | tr '\n' ' ')"
 echo ""
 echo "Current NAT rules:"
-if command -v sudo iptables &>/dev/null; then
-    sudo iptables -t nat -L POSTROUTING -n -v 2>/dev/null | grep -E "(MASQUERADE|192\.168)"
+if command -v iptables &>/dev/null; then
+    as_root iptables -t nat -L POSTROUTING -n -v 2>/dev/null | grep -E "(MASQUERADE|192\.168)" || true
 elif command -v nft &>/dev/null; then
-    nft list ruleset 2>/dev/null | grep -A5 -B5 "nat"
+    nft list ruleset 2>/dev/null | grep -A5 -B5 "nat" || true
 fi
 

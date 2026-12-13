@@ -32,6 +32,14 @@
 .PARAMETER WindowTimeoutSeconds
     How long to wait for a launched program to show a window. Default 20.
 
+.PARAMETER MoveRetryCount
+    How many times to verify (and retry) that a window ended up on the target
+    workspace before giving up. Default 3.
+
+.PARAMETER MoveRetryDelayMilliseconds
+    Delay before each verification attempt, giving komorebi time to react to a
+    window opening. Default 800.
+
 .PARAMETER WhatIf
     Shows what would be launched and where, without starting anything,
     without calling komorebic, and without writing a log file.

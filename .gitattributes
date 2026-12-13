@@ -1,0 +1,6 @@
+# Shell scripts must keep LF endings: CRLF breaks the shebang on Linux.
+*.sh text eol=lf
+
+# PowerShell and AutoHotkey files stay CRLF, as they are edited and run on Windows.
+*.ps1 text eol=crlf
+*.ahk text eol=crlf

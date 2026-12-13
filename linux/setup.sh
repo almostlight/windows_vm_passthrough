@@ -1,8 +1,15 @@
-#! /bin/bash
+#!/bin/bash
 
-VM_NAME=$(sudo virsh list --all --name | grep -i "win")
-DIR="$(dirname $(realpath $0))"
+DIR="$(dirname "$(realpath "$0")")"
 BIN_DIR="$HOME/.local/bin"
+VM_NAME=$(sudo virsh -c qemu:///system list --all --name | grep -i "win" | head -n 1 | tr -d '[:space:]')
+
+if [[ -z "$VM_NAME" ]]; then
+    echo "No libvirt domain matching 'win' was found. Create the VM and run this script again." >&2
+    exit 1
+fi
+
+HOOK_DIR="/etc/libvirt/hooks/qemu.d/${VM_NAME}"
 TARGET="$HOME/.local/share/applications/${VM_NAME}-looking-glass.desktop"
 ICON_TARGET="$HOME/.local/share/icons/${VM_NAME}-looking-glass.svg"
 LAUNCHER_TARGET="$BIN_DIR/${VM_NAME}_launch"
@@ -42,14 +49,17 @@ else
 	exit
 fi
 
-if ! [[ -x "$(command -v looking-glass-client 2>/dev/null)" ]]; then
-	cd $DIR
-	wget https://looking-glass.io/artifact/stable/source -O looking_glass.tar.gz
+if ! command -v looking-glass-client >/dev/null 2>&1; then
+	cd "$DIR" || exit 1
+	wget https://looking-glass.io/artifact/stable/source -O looking_glass.tar.gz || exit 1
 	mkdir -p looking_glass_source && tar -xf looking_glass.tar.gz -C looking_glass_source --strip-components=1
-	cd looking_glass_source/ && mkdir -p client/build/ && cd client/build/ && \
-		cmake -DCMAKE_INSTALL_PREFIX=~/.local .. && make install
-	cd $DIR
-	rm -rf ./looking_glass.tar.gz 
+	if ! (cd looking_glass_source/client && mkdir -p build && cd build &&
+		cmake -DCMAKE_INSTALL_PREFIX="$HOME/.local" .. &&
+		make -j"$(nproc)" install); then
+		echo "Building looking-glass-client failed." >&2
+		exit 1
+	fi
+	rm -rf ./looking_glass.tar.gz
 fi
 
 mkdir -p "$(dirname "$TARGET")"
@@ -79,32 +89,45 @@ sudo usermod -aG libvirt,kvm "$(whoami)"
 echo "To allow passwordless VM start/shutdown, run:"
 echo "sudo EDITOR=vim visudo"
 echo "Then add the line:"
-echo "$USERNAME ALL=(root) NOPASSWD: /usr/bin/virsh"
+echo "$(whoami) ALL=(root) NOPASSWD: /usr/bin/virsh"
 
-sudo mkdir -p /etc/libvirt/hooks/qemu.d/win11 && \
-	sudo mkdir -p /etc/libvirt/hooks/qemu.d/win11/prepare/begin && \
-	sudo mkdir -p /etc/libvirt/hooks/qemu.d/win11/release/end
+sudo mkdir -p "$HOOK_DIR/prepare/begin" "$HOOK_DIR/release/end"
 
-sudo cp -f "$DIR/vm_start.sh"			"/etc/libvirt/hooks/qemu.d/win11/prepare/begin/10-asusd-vfio.sh"
-sudo cp -f "$DIR/hugepages_start.sh"	"/etc/libvirt/hooks/qemu.d/win11/prepare/begin/20-reserve-hugepages.sh"
-sudo cp -f "$DIR/vm_stop.sh"			"/etc/libvirt/hooks/qemu.d/win11/release/end/40-asusd-integrated.sh"
-sudo cp -f "$DIR/hugepages_stop.sh"		"/etc/libvirt/hooks/qemu.d/win11/release/end/10-release-hugepages.sh"
+sudo cp -f "$DIR/vm_start.sh"			"$HOOK_DIR/prepare/begin/10-asusd-vfio.sh"
+sudo cp -f "$DIR/hugepages_start.sh"	"$HOOK_DIR/prepare/begin/20-reserve-hugepages.sh"
+sudo cp -f "$DIR/vm_stop.sh"			"$HOOK_DIR/release/end/40-asusd-integrated.sh"
+sudo cp -f "$DIR/hugepages_stop.sh"		"$HOOK_DIR/release/end/10-release-hugepages.sh"
 
-sudo chmod +x /etc/libvirt/hooks/qemu.d/win11/prepare/begin/10-asusd-vfio.sh
-sudo chmod +x /etc/libvirt/hooks/qemu.d/win11/release/end/40-asusd-integrated.sh
-sudo chmod +x /etc/libvirt/hooks/qemu.d/win11/prepare/begin/20-reserve-hugepages.sh
-sudo chmod +x /etc/libvirt/hooks/qemu.d/win11/release/end/10-release-hugepages.sh
+sudo chmod +x "$HOOK_DIR/prepare/begin/"*.sh "$HOOK_DIR/release/end/"*.sh
+
+# Memory reserved for the VM in MB, read by hugepages_start.sh. Set this to the
+# VM's <memory> value (in MiB) if it differs from the default.
+if ! sudo test -f "$HOOK_DIR/vm-vars.conf"; then
+	echo 'VM_MEMORY=16384' | sudo tee "$HOOK_DIR/vm-vars.conf" > /dev/null
+	echo "Wrote $HOOK_DIR/vm-vars.conf (VM_MEMORY=16384); adjust it to match the VM memory."
+fi
 
 # update grub driver loading
 grep -q 'nvidia_drm.modeset=1' /etc/default/grub || \
-	sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 splash rd.driver.blacklist=nouveau,nova_core modprobe.blacklist=nouveau,nova_core nvidia_drm.modeset=1"/' /etc/default/grub
+	sudo sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 splash rd.driver.blacklist=nouveau,nova_core modprobe.blacklist=nouveau,nova_core nvidia_drm.modeset=1"/' /etc/default/grub
 grep -q 'GRUB_CMDLINE_LINUX_DEFAULT' /etc/default/grub || \
-	echo 'GRUB_CMDLINE_LINUX_DEFAULT="splash rd.driver.blacklist=nouveau,nova_core modprobe.blacklist=nouveau,nova_core nvidia_drm.modeset=1"' >> /etc/default/grub
+	echo 'GRUB_CMDLINE_LINUX_DEFAULT="splash rd.driver.blacklist=nouveau,nova_core modprobe.blacklist=nouveau,nova_core nvidia_drm.modeset=1"' | sudo tee -a /etc/default/grub > /dev/null
 
-sudo grub2-mkconfig -o /boot/grub2/grub.cfg
+if [[ -f /boot/grub2/grub.cfg ]] && command -v grub2-mkconfig >/dev/null 2>&1; then
+	sudo grub2-mkconfig -o /boot/grub2/grub.cfg
+elif command -v update-grub >/dev/null 2>&1; then
+	sudo update-grub
+elif command -v grub-mkconfig >/dev/null 2>&1; then
+	sudo grub-mkconfig -o /boot/grub/grub.cfg
+else
+	echo "Could not find a grub configuration tool; update the boot loader manually." >&2
+fi
 
-sudo usermod -aG libvirt,kvm "$(whoami)"
-supergfxctl -m Vfio
+if command -v supergfxctl >/dev/null 2>&1; then
+	supergfxctl -m Vfio
+else
+	echo "supergfxctl not found; set the graphics mode to VFIO manually." >&2
+fi
 
 echo "Setup complete! You can now launch Windows 11 via your application menu."
 

@@ -23,10 +23,18 @@ function Test-DisplayDuplication {
 
 if ($BarWatchdog) {
     $bar = Join-Path $ProgramFiles "komorebi\bin\komorebi-bar.exe"
-    $barConfigs = @(
-        (Join-Path $BasePath "komorebi.bar.json"),
-        (Join-Path $BasePath "komorebi.bar.1.json")
-    )
+    # One bar config per monitor: komorebi.bar.json plus komorebi.bar.<n>.json.
+    # Only configs that exist are used, so a single-monitor setup is fine.
+    $barCandidates = @(Join-Path $BasePath "komorebi.bar.json") +
+        @(Get-ChildItem $BasePath -Filter "komorebi.bar.*.json" -File -ErrorAction SilentlyContinue |
+            Sort-Object Name |
+            ForEach-Object { $_.FullName })
+    $barConfigs = @($barCandidates | Where-Object { Test-Path $_ -PathType Leaf })
+
+    if (-not $barConfigs) {
+        Write-Warning "No komorebi bar configuration found in $BasePath"
+    }
+
     $mutex = New-Object Threading.Mutex($false, "WindowsSetup.KomorebiBarWatchdog")
     $ownsMutex = $false
 
@@ -50,7 +58,7 @@ if ($BarWatchdog) {
                         -WindowStyle Hidden `
                         -ErrorAction Stop
                 } catch {
-                    Write-Error "Could not start komorebi: $($_.Exception.Message)"
+                    Write-Warning "Could not start komorebi: $($_.Exception.Message)"
                 }
             }
 
@@ -60,20 +68,15 @@ if ($BarWatchdog) {
             for ($index = 0; $index -lt $desiredBarCount; $index++) {
                 if ($barProcesses.Count -le $index) {
                     $barConfig = $barConfigs[$index]
-                    if (-not (Test-Path $barConfig -PathType Leaf)) {
-                        Write-Error "Komorebi bar configuration was not found: $barConfig"
-                        continue
+                    try {
+                        Start-Process $bar `
+                            -ArgumentList @("--config", $barConfig) `
+                            -WorkingDirectory $BasePath `
+                            -WindowStyle Hidden `
+                            -ErrorAction Stop
+                    } catch {
+                        Write-Warning "Could not start komorebi-bar for monitor ${index}: $($_.Exception.Message)"
                     }
-
-                try {
-                    Start-Process $bar `
-                        -ArgumentList @("--config", $barConfig) `
-                        -WorkingDirectory $BasePath `
-                        -WindowStyle Hidden `
-                        -ErrorAction Stop
-                } catch {
-                    Write-Error "Could not start komorebi-bar for monitor $index`: $($_.Exception.Message)"
-                }
                 }
             }
 
@@ -83,7 +86,7 @@ if ($BarWatchdog) {
                         Stop-Process -Id $extra.Id -Force -ErrorAction Stop
                         Write-Warning "Stopped extra komorebi-bar (PID $($extra.Id)); displays are duplicated"
                     } catch {
-                        Write-Error "Could not stop extra komorebi-bar PID $($extra.Id): $($_.Exception.Message)"
+                        Write-Warning "Could not stop extra komorebi-bar PID $($extra.Id): $($_.Exception.Message)"
                     }
                 }
             }
@@ -92,7 +95,7 @@ if ($BarWatchdog) {
                 try {
                     $process.PriorityClass = $processPriority
                 } catch {
-                    Write-Error "Could not set priority for $($process.ProcessName): $($_.Exception.Message)"
+                    Write-Warning "Could not set priority for $($process.ProcessName): $($_.Exception.Message)"
                 }
             }
 
@@ -113,7 +116,11 @@ function Set-StartupProcessPriority {
     )
 
     foreach ($process in (Get-Process -Name $Names -ErrorAction SilentlyContinue)) {
-        $process.PriorityClass = $processPriority
+        try {
+            $process.PriorityClass = $processPriority
+        } catch {
+            Write-Warning "Could not set priority for $($process.ProcessName): $($_.Exception.Message)"
+        }
     }
 }
 
@@ -122,7 +129,7 @@ Set-StartupProcessPriority @("komorebi", "whkd")
 $powerToysProcesses = Get-Process -Name "PowerToys" -ErrorAction SilentlyContinue
 if (-not $powerToysProcesses) {
     if (-not (Test-Path $powerToys -PathType Leaf)) {
-        Write-Error "PowerToys executable was not found: $powerToys"
+        Write-Warning "PowerToys executable was not found: $powerToys"
     } else {
         Start-Process $powerToys `
             -WorkingDirectory (Split-Path $powerToys) `
@@ -169,8 +176,8 @@ if ((Test-Path $workspaceAppsConfig -PathType Leaf) -and (Test-Path $workspaceAp
             -WindowStyle Hidden `
             -ErrorAction Stop
     } catch {
-        Write-Error "Could not start the workspace app launcher: $($_.Exception.Message)"
+        Write-Warning "Could not start the workspace app launcher: $($_.Exception.Message)"
     }
 }
 
-# taskkill /f /im explorer.exe      # this is buggy    
+# taskkill /f /im explorer.exe      # this is buggy

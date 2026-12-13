@@ -1,7 +1,8 @@
 
 $ErrorActionPreference = 'Stop'
 
-Add-Type @'
+if (-not ('TaskbarControl' -as [type])) {
+	Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -16,6 +17,7 @@ public static class TaskbarControl {
 	public static extern bool IsWindowVisible(IntPtr hwnd);
 }
 '@
+}
 
 $taskbar = [TaskbarControl]::FindWindow('Shell_TrayWnd', $null)
 

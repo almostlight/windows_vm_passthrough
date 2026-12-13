@@ -240,12 +240,15 @@ function Read-TimedChoice {
     try {
         $Deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
         $LastShown = -1
+        $LastLength = 0
         while ($True) {
             $Remaining = [Math]::Max(0, [Math]::Ceiling(
                 ($Deadline - [DateTime]::UtcNow).TotalSeconds
             ))
             if ($Remaining -ne $LastShown) {
-                [Console]::Write("`r$Prompt [$Remaining] ")
+                $Text = "$Prompt [$Remaining] "
+                [Console]::Write("`r" + $Text.PadRight($LastLength))
+                $LastLength = $Text.Length
                 $LastShown = $Remaining
             }
             if ([Console]::KeyAvailable) {
@@ -304,6 +307,10 @@ function Get-File {
         [string]$WorkPath = $Env:TEMP
     )
     $DownloadPath = Join-Path $WorkPath ([IO.Path]::GetFileName($Out) + ".$PID.download")
+    $OutDir = Split-Path $Out -Parent
+    if ($OutDir -and -not (Test-Path $OutDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    }
     for ($I = 0; $I -lt 3; $I++) {
         try {
             Remove-Item $DownloadPath -Force -ErrorAction SilentlyContinue
@@ -336,7 +343,7 @@ function Get-RawRepositoryFile {
     .DESCRIPTION
         Thin wrapper over Get-File using the WindowsSetup raw base URL.
     .PARAMETER RelativePath
-        Path relative to the repository root, e.g. 'Windows/winget-packages.txt'.
+        Path relative to the repository root, e.g. 'windows/SetupFunctions.ps1'.
     .PARAMETER Out
         Destination path.
     .PARAMETER BaseUrl
@@ -344,7 +351,7 @@ function Get-RawRepositoryFile {
     .PARAMETER WorkPath
         Directory for the staging download.
     .EXAMPLE
-        Get-RawRepositoryFile -RelativePath 'Windows/winget-packages.txt' -Out $List
+        Get-RawRepositoryFile -RelativePath 'windows/SetupFunctions.ps1' -Out $Functions
     #>
     [CmdletBinding()]
     param (
@@ -352,7 +359,7 @@ function Get-RawRepositoryFile {
         [string]$RelativePath,
         [Parameter(Mandatory)]
         [string]$Out,
-        [string]$BaseUrl = 'https://raw.githubusercontent.com/almostlight/WindowsSetup/main',
+        [string]$BaseUrl = 'https://raw.githubusercontent.com/almostlight/windows_11/main',
         [string]$WorkPath = $Env:TEMP
     )
     Get-File -Url "$BaseUrl/$RelativePath" -Out $Out -WorkPath $WorkPath
@@ -396,20 +403,6 @@ function Get-LatestGitHubAsset {
                 -Uri "https://api.github.com/repos/$Repository/releases/latest" `
                 -Headers $Headers `
                 -ErrorAction Stop
-            $Asset = $Null
-            if ($AssetName) {
-                $Asset = $Release.assets | Where-Object name -eq $AssetName | Select-Object -First 1
-            } elseif ($AssetPattern) {
-                $Asset = $Release.assets | Where-Object { $_.name -like $AssetPattern } | Select-Object -First 1
-            }
-            if (-not $Asset) {
-                $Wanted = if ($AssetName) { $AssetName } else { $AssetPattern }
-                throw "GitHub release asset was not found: $Repository/$Wanted"
-            }
-            return [pscustomobject]@{
-                Url = $Asset.browser_download_url
-                Sha256 = if ($Asset.digest -match '^sha256:([a-f0-9]{64})$') { $Matches[1] } else { $Null }
-            }
         } catch {
             $Attempt++
             if ($_.Exception.Message -match 'rate limit' -and $Attempt -le $MaxRetries) {
@@ -418,6 +411,20 @@ function Get-LatestGitHubAsset {
                 continue
             }
             throw "GitHub API request failed: $($_.Exception.Message)"
+        }
+        $Asset = $Null
+        if ($AssetName) {
+            $Asset = $Release.assets | Where-Object name -eq $AssetName | Select-Object -First 1
+        } elseif ($AssetPattern) {
+            $Asset = $Release.assets | Where-Object { $_.name -like $AssetPattern } | Select-Object -First 1
+        }
+        if (-not $Asset) {
+            $Wanted = if ($AssetName) { $AssetName } else { $AssetPattern }
+            throw "GitHub release asset was not found: $Repository/$Wanted"
+        }
+        return [pscustomobject]@{
+            Url = $Asset.browser_download_url
+            Sha256 = if ($Asset.digest -match '^sha256:([a-f0-9]{64})$') { $Matches[1] } else { $Null }
         }
     }
 }

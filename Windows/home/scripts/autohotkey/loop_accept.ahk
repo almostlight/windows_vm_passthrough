@@ -9,7 +9,7 @@ toggle := false
     if (toggle) {
         SetTimer(SendClickAndEnter, 50)
         ToolTip("Loop ON: Sending Left Click + Enter every 50ms", 10, 10)
-        A_KeyDelay := 50
+        SetKeyDelay(50)
     } else {
         SetTimer(SendClickAndEnter, 0)
         ToolTip()

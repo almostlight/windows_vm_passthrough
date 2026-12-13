@@ -37,19 +37,25 @@ CapsLock::Send "{Esc}"
         ; Get the first selected item from the active Explorer window.
         for explorer in shell.Windows {
             try {
-                if (explorer.HWND = WinExist("A") && explorer.Document.SelectedItems.Count > 0) 
+                if (explorer.HWND = WinExist("A") && explorer.Document.SelectedItems.Count > 0) {
                     selected := explorer.Document.SelectedItems.Item(0).Path
-                    break
                 }
             }
+            if (selected) {
+                break
+            }
+        }
 
+        ; Fall back to the first selection found in any Explorer window.
         if (!selected) {
             for explorer in shell.Windows {
                 try {
                     if (explorer.Document.SelectedItems.Count > 0) {
                         selected := explorer.Document.SelectedItems.Item(0).Path
-                        break
                     }
+                }
+                if (selected) {
+                    break
                 }
             }
         }
