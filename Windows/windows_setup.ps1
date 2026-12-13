@@ -1041,21 +1041,425 @@ function Copy-HomeConfigFiles {
     }
 }
 
-function Set-DefaultWallpaper {
+function Get-ThemesDirectory {
     <#
     .SYNOPSIS
-        Sets the desktop and lock screen wallpaper from the repository.
+        Returns the themes submodule directory, initialising the submodule when needed.
+    .DESCRIPTION
+        Theme assets live in the themes submodule (almostlight/themes). A shallow
+        clone of this repository leaves the submodule empty, so it is initialised
+        on demand. Returns $Null when the submodule is absent, cannot be
+        initialised, or holds no assets.
     .PARAMETER RepositoryPath
-        Path to the 'Windows' directory in the repository clone.
+        Path to the root of the repository clone.
     .EXAMPLE
-        Set-DefaultWallpaper -RepositoryPath "$RepoDir\Windows"
+        $ThemesDir = Get-ThemesDirectory -RepositoryPath $RepoDir
     #>
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
         [string]$RepositoryPath
     )
-    $SourceWallpaper = Join-Path $RepositoryPath 'home\.config\default.png'
+    $ThemesDir = Join-Path $RepositoryPath 'themes'
+    if ((Test-Path $ThemesDir -PathType Container) -and
+        (Get-ChildItem -LiteralPath $ThemesDir -Force -ErrorAction SilentlyContinue)) {
+        return $ThemesDir
+    }
+    if (-not (Test-Path (Join-Path $RepositoryPath '.gitmodules') -PathType Leaf)) {
+        Write-SetupLog -Msg 'The repository clone has no themes submodule, skipping theme deployment' -Type 'WARN'
+        return $Null
+    }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        Write-SetupLog -Msg 'Git is required to initialise the themes submodule, skipping theme deployment' -Type 'WARN'
+        return $Null
+    }
+
+    Write-SetupLog -Msg 'Initialising the themes submodule'
+    $SubmoduleOutput = & git -C $RepositoryPath submodule update --init -- themes 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "git submodule update for 'themes' failed with exit code $LASTEXITCODE`: $SubmoduleOutput"
+    }
+    if ($SubmoduleOutput) {
+        Write-SetupLog -Msg "Themes submodule: $SubmoduleOutput"
+    }
+    if (-not (Get-ChildItem -LiteralPath $ThemesDir -Force -ErrorAction SilentlyContinue)) {
+        Write-SetupLog -Msg 'The themes submodule is empty, skipping theme deployment' -Type 'WARN'
+        return $Null
+    }
+    Write-SetupLog -Msg "Themes submodule available at $ThemesDir" -Type 'SUCCESS'
+    return $ThemesDir
+}
+
+function Get-ThemeFiles {
+    <#
+    .SYNOPSIS
+        Finds theme asset files by wildcard under the themes submodule.
+    .DESCRIPTION
+        Walks the themes submodule recursively and returns the files matching
+        -Filter, sorted by full path so deployment order is stable. Any layout
+        under the submodule works: assets are found by file name, not by a fixed
+        directory structure.
+    .PARAMETER ThemesDirectory
+        Path to the themes submodule.
+    .PARAMETER Filter
+        Wildcard applied to the file name, for example '*.vim'.
+    .EXAMPLE
+        Get-ThemeFiles -ThemesDirectory $ThemesDir -Filter '*.vim'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$ThemesDirectory,
+        [Parameter(Mandatory)]
+        [string]$Filter
+    )
+    Get-ChildItem -LiteralPath $ThemesDirectory -Recurse -File -Filter $Filter -ErrorAction SilentlyContinue |
+        Sort-Object -Property FullName
+}
+
+function Install-ThemeVimColorSchemes {
+    <#
+    .SYNOPSIS
+        Links the theme color schemes into the vim and gvim colors directories.
+    .DESCRIPTION
+        Every *.vim file under the themes submodule is symlinked into
+        %USERPROFILE%\.vim\colors, which MSYS2 vim reads, and into
+        %USERPROFILE%\vimfiles\colors, which Windows vim reads.
+    .PARAMETER ThemesDirectory
+        Path to the themes submodule.
+    .EXAMPLE
+        Install-ThemeVimColorSchemes -ThemesDirectory $ThemesDir
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$ThemesDirectory
+    )
+    $ColorSchemes = @(Get-ThemeFiles -ThemesDirectory $ThemesDirectory -Filter '*.vim')
+    if (-not $ColorSchemes) {
+        Write-SetupLog -Msg 'No vim color schemes found in the themes submodule' -Type 'WARN'
+        return
+    }
+
+    $ColorsDirectories = @(
+        (Join-Path $Script:BasePath '.vim\colors'),
+        (Join-Path $Script:BasePath 'vimfiles\colors')
+    )
+    foreach ($ColorScheme in $ColorSchemes) {
+        foreach ($ColorsDirectory in $ColorsDirectories) {
+            Set-SymbolicLink -Source $ColorScheme.FullName -Target (Join-Path $ColorsDirectory $ColorScheme.Name)
+        }
+        Write-SetupLog -Msg "Linked vim color scheme $($ColorScheme.Name) into the vim and gvim colors directories"
+    }
+}
+
+function Set-VSCodeColorTheme {
+    <#
+    .SYNOPSIS
+        Selects a color theme in the VS Code user settings.
+    .DESCRIPTION
+        Sets workbench.colorTheme in settings.json. The file is edited as text
+        because VS Code settings may contain comments; the key is added after the
+        root object when it is missing.
+    .PARAMETER Label
+        Theme label as declared in the extension manifest.
+    .PARAMETER SettingsPath
+        Path to the VS Code user settings.json.
+    .EXAMPLE
+        Set-VSCodeColorTheme -Label 'Navy Gold Dark'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Label,
+        [string]$SettingsPath = (Join-Path $Env:APPDATA 'Code\User\settings.json')
+    )
+    if (-not (Test-Path $SettingsPath -PathType Leaf)) {
+        Write-SetupLog -Msg "VS Code settings were not found at $SettingsPath, skipping color theme selection" -Type 'WARN'
+        return
+    }
+
+    $Settings = Get-Content -LiteralPath $SettingsPath -Raw
+    $Pattern = '"workbench\.colorTheme"\s*:\s*"[^"]*"'
+    $Replacement = '"workbench.colorTheme": "' + $Label + '"'
+    if ([regex]::IsMatch($Settings, $Pattern)) {
+        $Settings = [regex]::Replace($Settings, $Pattern, $Replacement.Replace('$', '$$'))
+    } else {
+        $RootIndex = $Settings.IndexOf('{')
+        if ($RootIndex -lt 0) {
+            throw "Could not locate the root object in $SettingsPath"
+        }
+        $Settings = $Settings.Insert($RootIndex + 1, "`n    $Replacement,")
+    }
+    Set-Content -LiteralPath $SettingsPath -Value $Settings.TrimEnd() -Encoding utf8
+    Write-SetupLog -Msg "Set VS Code color theme to $Label"
+}
+
+function Install-ThemeVSCodeExtensions {
+    <#
+    .SYNOPSIS
+        Installs the theme extensions from the themes submodule into VS Code.
+    .DESCRIPTION
+        A theme extension is any directory under the themes submodule whose name
+        contains 'vscode' and that holds a package.json manifest. The directory is
+        copied to %USERPROFILE%\.vscode\extensions\<publisher>.<name>-<version>,
+        which is where VS Code discovers user extensions, and the dark theme
+        variant is then selected through Set-VSCodeColorTheme.
+    .PARAMETER ThemesDirectory
+        Path to the themes submodule.
+    .EXAMPLE
+        Install-ThemeVSCodeExtensions -ThemesDirectory $ThemesDir
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$ThemesDirectory
+    )
+    $Manifests = @(Get-ThemeFiles -ThemesDirectory $ThemesDirectory -Filter 'package.json' |
+        Where-Object { $_.Directory.Name -match '(?i)vscode' })
+    if (-not $Manifests) {
+        Write-SetupLog -Msg 'No VS Code theme extensions found in the themes submodule' -Type 'WARN'
+        return
+    }
+
+    $ExtensionsDir = Join-Path $Script:BasePath '.vscode\extensions'
+    foreach ($Manifest in $Manifests) {
+        $Definition = Get-Content -LiteralPath $Manifest.FullName -Raw | ConvertFrom-Json
+        foreach ($Field in 'publisher', 'name', 'version') {
+            if (-not $Definition.$Field) {
+                throw "VS Code theme extension manifest $($Manifest.FullName) has no '$Field' field"
+            }
+        }
+
+        $ExtensionDir = Join-Path $ExtensionsDir ('{0}.{1}-{2}' -f $Definition.publisher, $Definition.name, $Definition.version)
+        if (Test-Path $ExtensionDir) {
+            Remove-Item -LiteralPath $ExtensionDir -Recurse -Force
+        }
+        Copy-Item -LiteralPath $Manifest.Directory.FullName -Destination $ExtensionDir -Recurse -Force
+        Write-SetupLog -Msg "Installed VS Code theme extension to $ExtensionDir" -Type 'SUCCESS'
+
+        $Themes = @($Definition.contributes.themes | Where-Object { $_ })
+        if (-not $Themes) {
+            Write-SetupLog -Msg "Extension manifest $($Manifest.FullName) contributes no themes, skipping color theme selection" -Type 'WARN'
+            continue
+        }
+        $Preferred = @($Themes | Where-Object { $_.uiTheme -eq 'vs-dark' }) + $Themes | Select-Object -First 1
+        Set-VSCodeColorTheme -Label $Preferred.label
+    }
+}
+
+function Set-WindowsTerminalSchemes {
+    <#
+    .SYNOPSIS
+        Merges color schemes into one Windows Terminal settings file.
+    .DESCRIPTION
+        Rebuilds the "schemes" array from its entries, replacing the ones whose
+        name matches -Schemes and appending the new ones. The file is edited as
+        text because Windows Terminal settings may contain comments. When
+        -DefaultSchemeName is given, profiles.defaults.colorScheme is set to it.
+    .PARAMETER SettingsPath
+        Path to the Windows Terminal settings.json.
+    .PARAMETER Schemes
+        Scheme objects, each with a name and color entries.
+    .PARAMETER DefaultSchemeName
+        Scheme to select as the default color scheme.
+    .EXAMPLE
+        Set-WindowsTerminalSchemes -SettingsPath $Path -Schemes $Schemes -DefaultSchemeName 'Navy Gold Dark'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$SettingsPath,
+        [Parameter(Mandatory)]
+        [object[]]$Schemes,
+        [string]$DefaultSchemeName
+    )
+    $Settings = Get-Content -LiteralPath $SettingsPath -Raw
+    $NewBlocks = @($Schemes | ForEach-Object { ($_ | ConvertTo-Json -Compress -Depth 4).Trim() })
+    $NewNames = @($Schemes | ForEach-Object { $_.name })
+
+    $ListPattern = '(?s)("schemes"\s*:\s*\[)(.*?)(\])'
+    $ListMatch = [regex]::Match($Settings, $ListPattern)
+    if ($ListMatch.Success) {
+        $KeptBlocks = @([regex]::Matches($ListMatch.Groups[2].Value, '\{[^{}]*\}') |
+            ForEach-Object { ($_.Value -replace '\r?\n\s*', ' ').Trim() } |
+            Where-Object {
+                $Block = $_
+                -not ($NewNames | Where-Object { $Block -match ('"name"\s*:\s*"' + [regex]::Escape($_) + '"') })
+            })
+        $Body = "`n    " + ((@($KeptBlocks) + $NewBlocks | Where-Object { $_ }) -join ",`n    ") + "`n  "
+        $Settings = $Settings.Substring(0, $ListMatch.Groups[2].Index) +`
+            $Body +`
+            $Settings.Substring($ListMatch.Groups[2].Index + $ListMatch.Groups[2].Length)
+    } else {
+        $RootIndex = $Settings.IndexOf('{')
+        if ($RootIndex -lt 0) {
+            throw "Could not locate the root object in $SettingsPath"
+        }
+        $Settings = $Settings.Insert($RootIndex + 1, "`n  `"schemes`": [`n    $($NewBlocks -join ",`n    ")`n  ],")
+    }
+
+    $Settings = Set-WindowsTerminalDefaultScheme -Settings $Settings -SettingsPath $SettingsPath -Name $DefaultSchemeName
+    Set-Content -LiteralPath $SettingsPath -Value $Settings.TrimEnd() -Encoding utf8
+    Write-SetupLog -Msg "Merged Windows Terminal color schemes into $SettingsPath"
+}
+
+function Set-WindowsTerminalDefaultScheme {
+    <#
+    .SYNOPSIS
+        Sets profiles.defaults.colorScheme in Windows Terminal settings text.
+    .DESCRIPTION
+        Returns the settings text with colorScheme set to -Name. Returns the text
+        unchanged, with a warning, when profiles.defaults cannot be located or no
+        name is given.
+    .PARAMETER Settings
+        Windows Terminal settings as text.
+    .PARAMETER SettingsPath
+        Path the text came from, used in log messages.
+    .PARAMETER Name
+        Color scheme to select.
+    .EXAMPLE
+        $Settings = Set-WindowsTerminalDefaultScheme -Settings $Settings -SettingsPath $Path -Name 'Navy Gold Dark'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Settings,
+        [Parameter(Mandatory)]
+        [string]$SettingsPath,
+        [string]$Name
+    )
+    if (-not $Name) {
+        return $Settings
+    }
+
+    $DefaultsPattern = '(?s)("profiles"\s*:\s*\{\s*"defaults"\s*:\s*\{)(.*?)(\}\s*,?\s*"list"\s*:)'
+    $DefaultsMatch = [regex]::Match($Settings, $DefaultsPattern)
+    if (-not $DefaultsMatch.Success) {
+        Write-SetupLog -Msg "Could not locate profiles.defaults in $SettingsPath, leaving the default color scheme unchanged" -Type 'WARN'
+        return $Settings
+    }
+
+    $Defaults = $DefaultsMatch.Groups[2].Value
+    $ColorSchemePattern = '"colorScheme"\s*:\s*"[^"]*"'
+    $Replacement = '"colorScheme": "' + $Name + '"'
+    if ([regex]::IsMatch($Defaults, $ColorSchemePattern)) {
+        $Defaults = [regex]::Replace($Defaults, $ColorSchemePattern, $Replacement.Replace('$', '$$'))
+    } else {
+        $Defaults = "`n            $Replacement," + $Defaults
+    }
+    return $Settings.Substring(0, $DefaultsMatch.Groups[2].Index) +`
+        $Defaults +`
+        $Settings.Substring($DefaultsMatch.Groups[2].Index + $DefaultsMatch.Groups[2].Length)
+}
+
+function Set-ThemeWindowsTerminalSchemes {
+    <#
+    .SYNOPSIS
+        Adds the theme color schemes to every Windows Terminal settings file.
+    .DESCRIPTION
+        Reads each *terminal*.json file under the themes submodule as an array of
+        color schemes and merges them into the Windows Terminal settings files.
+        The first scheme whose name contains 'Dark' becomes the default color
+        scheme, falling back to the first scheme in the file.
+    .PARAMETER ThemesDirectory
+        Path to the themes submodule.
+    .EXAMPLE
+        Set-ThemeWindowsTerminalSchemes -ThemesDirectory $ThemesDir
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$ThemesDirectory
+    )
+    $SchemeFiles = @(Get-ThemeFiles -ThemesDirectory $ThemesDirectory -Filter '*terminal*.json')
+    if (-not $SchemeFiles) {
+        Write-SetupLog -Msg 'No Windows Terminal color schemes found in the themes submodule' -Type 'WARN'
+        return
+    }
+
+    $Schemes = @(foreach ($SchemeFile in $SchemeFiles) {
+        Get-Content -LiteralPath $SchemeFile.FullName -Raw | ConvertFrom-Json
+    }) | Where-Object { $_.name }
+    if (-not $Schemes) {
+        Write-SetupLog -Msg 'The Windows Terminal scheme files hold no named schemes' -Type 'WARN'
+        return
+    }
+
+    $SettingsPaths = @(
+        (Join-Path $Env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'),
+        (Join-Path $Env:LOCALAPPDATA 'Microsoft\Windows Terminal\settings.json')
+    ) | Where-Object { Test-Path $_ -PathType Leaf }
+    if (-not $SettingsPaths) {
+        Write-SetupLog -Msg 'Windows Terminal settings were not found; skipping terminal color scheme configuration' -Type 'WARN'
+        return
+    }
+
+    $DefaultScheme = @($Schemes | Where-Object { $_.name -match '(?i)dark' }) + @($Schemes) | Select-Object -First 1
+    foreach ($SettingsPath in $SettingsPaths) {
+        Set-WindowsTerminalSchemes -SettingsPath $SettingsPath -Schemes $Schemes -DefaultSchemeName $DefaultScheme.name
+    }
+}
+
+function Install-Themes {
+    <#
+    .SYNOPSIS
+        Deploys the theme assets from the themes submodule.
+    .DESCRIPTION
+        Finds theme assets anywhere under the themes submodule and deploys them:
+        - *.vim into %USERPROFILE%\.vim\colors and %USERPROFILE%\vimfiles\colors
+        - a vscode* directory holding a package.json into
+          %USERPROFILE%\.vscode\extensions, selecting its dark variant
+        - *terminal*.json scheme arrays into the Windows Terminal settings
+        Wallpapers named default.png and default_lock.png are deployed by
+        Set-DefaultWallpaper.
+    .PARAMETER ThemesDirectory
+        Path to the themes submodule.
+    .EXAMPLE
+        Install-Themes -ThemesDirectory "$RepoDir\themes"
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$ThemesDirectory
+    )
+    Install-ThemeVimColorSchemes -ThemesDirectory $ThemesDirectory
+    Install-ThemeVSCodeExtensions -ThemesDirectory $ThemesDirectory
+    Set-ThemeWindowsTerminalSchemes -ThemesDirectory $ThemesDirectory
+}
+
+function Set-DefaultWallpaper {
+    <#
+    .SYNOPSIS
+        Sets the desktop and lock screen wallpaper from the themes submodule.
+    .DESCRIPTION
+        Prefers default.png and default_lock.png from the themes submodule and
+        falls back to the copies in the 'Windows\home\.config' directory of the
+        repository clone.
+    .PARAMETER RepositoryPath
+        Path to the 'Windows' directory in the repository clone.
+    .PARAMETER ThemesDirectory
+        Path to the themes submodule. Wallpapers from the repository are used
+        when it is omitted.
+    .EXAMPLE
+        Set-DefaultWallpaper -RepositoryPath "$RepoDir\Windows" -ThemesDirectory $ThemesDir
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$RepositoryPath,
+        [string]$ThemesDirectory
+    )
+    $SourceWallpaper = $Null
+    if ($ThemesDirectory) {
+        $ThemeWallpaper = @(Get-ThemeFiles -ThemesDirectory $ThemesDirectory -Filter 'default.png') | Select-Object -First 1
+        if ($ThemeWallpaper) {
+            $SourceWallpaper = $ThemeWallpaper.FullName
+        }
+    }
+    if (-not $SourceWallpaper) {
+        $SourceWallpaper = Join-Path $RepositoryPath 'home\.config\default.png'
+    }
     if (-not (Test-Path $SourceWallpaper -PathType Leaf)) {
         throw "Wallpaper file was not found: $SourceWallpaper"
     }
@@ -1070,7 +1474,16 @@ function Set-DefaultWallpaper {
     }
     Write-SetupLog -Msg "Set desktop wallpaper to $TargetWallpaper"
 
-    $SourceLockScreen = Join-Path $RepositoryPath 'home\.config\default_lock.png'
+    $SourceLockScreen = $Null
+    if ($ThemesDirectory) {
+        $ThemeLockScreen = @(Get-ThemeFiles -ThemesDirectory $ThemesDirectory -Filter 'default_lock.png') | Select-Object -First 1
+        if ($ThemeLockScreen) {
+            $SourceLockScreen = $ThemeLockScreen.FullName
+        }
+    }
+    if (-not $SourceLockScreen) {
+        $SourceLockScreen = Join-Path $RepositoryPath 'home\.config\default_lock.png'
+    }
     if (-not (Test-Path $SourceLockScreen -PathType Leaf)) {
         Write-SetupLog -Msg "Lock screen image was not found: $SourceLockScreen, skipping lock screen configuration" -Type 'WARN'
         return
@@ -1182,12 +1595,13 @@ function Add-StartupFolderShortcuts {
 function Deploy-HomeConfiguration {
     <#
     .SYNOPSIS
-        Deploys home config, wallpaper, startup tasks, and Quick Access pin.
+        Deploys home config, themes, wallpaper, startup tasks, and Quick Access pin.
     .DESCRIPTION
         Clones the WindowsSetup repository when missing, symlinks the home
-        config files, sets wallpapers, links .vimrc for VS Code, pins the home
-        folder to Quick Access, removes the legacy startup shortcut, and
-        registers the logon scheduled tasks.
+        config files, deploys the theme assets from the themes submodule, sets
+        wallpapers, links .vimrc for VS Code, pins the home folder to Quick
+        Access, removes the legacy startup shortcut, and registers the logon
+        scheduled tasks.
     .EXAMPLE
         Deploy-HomeConfiguration
     #>
@@ -1195,9 +1609,13 @@ function Deploy-HomeConfiguration {
     param ()
     $RepoDir = Get-SetupRepository
     $RepoHomeDir = Join-Path $RepoDir 'Windows\home'
+    $ThemesDir = Get-ThemesDirectory -RepositoryPath $RepoDir
 
     Copy-HomeConfigFiles -RepoHomeDir $RepoHomeDir
-    Set-DefaultWallpaper -RepositoryPath (Join-Path $RepoDir 'Windows')
+    if ($ThemesDir) {
+        Install-Themes -ThemesDirectory $ThemesDir
+    }
+    Set-DefaultWallpaper -RepositoryPath (Join-Path $RepoDir 'Windows') -ThemesDirectory $ThemesDir
 
     $SourceVimrc = Join-Path $Script:BasePath '.vimrc'
     $TargetVimrc = Join-Path $Env:LOCALAPPDATA 'Microsoft VS Code\.vimrc'

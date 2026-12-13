@@ -97,8 +97,29 @@ irm https://raw.githubusercontent.com/almostlight/WindowsSetup/main/Windows/wind
 -  **Scheduled-task debloat** - Disable selected Windows telemetry and consumer-experience tasks (tasks are kept and can be re-enabled)
 -  **App autostart disabled** - Removes Discord, Teams, and other third-party apps from the Run/RunOnce registry keys, Startup folders, and logon-trigger scheduled tasks; blocks their StartupApproved entries (0x03) so re-added Run entries stay off; disables the new Teams startup task (`AppModel\SystemAppData\...\TeamsTfwStartupTask` `State=0`, the documented MSTeams remediation); and sets Discord's `OPEN_ON_STARTUP=false`
 -  **Komorebi themes** - Install full Komorebi and komorebi-bar configs with the custom dark blue/gold theme
+-  **Theme assets** - Deploy the editor, terminal, and wallpaper themes from the [`themes`](https://github.com/almostlight/themes) submodule (dark variant selected by default; see [Theme assets](#theme-assets))
 -  **Komorebi supervision** - Register a dedicated Scheduled Task that keeps `komorebi` and one `komorebi-bar` per monitor running after logon (a single bar when displays are duplicated, so bars do not stack) and restarts the watchdog if it fails
 -  **Workspace auto-launch** - At logon, `windows-startup.ps1` runs `scripts\open-workspace-apps.ps1` when `workspace-apps.json` exists in the home directory; it waits for komorebi, then opens each listed program in its named komorebi workspace via `komorebic focus-monitor-workspace` / `move-to-workspace`. Edit `workspace-apps.json` to change the program-to-workspace mapping, run the script manually with `-WhatIf` to preview, or delete the file to disable
+
+## Theme assets
+
+Editor, terminal, and wallpaper themes live in the [`almostlight/themes`](https://github.com/almostlight/themes) repository, which this repository mounts as the `themes` submodule. The setup initialises the submodule when the clone leaves it empty and deploys what it finds by file type, so a new theme directory needs no script change:
+
+| Asset | Deployed to | Behaviour |
+| --- | --- | --- |
+| `*.vim` | `%USERPROFILE%\.vim\colors` and `%USERPROFILE%\vimfiles\colors` | Symlinked, so editing the submodule updates vim (MSYS2) and Windows vim |
+| a `vscode*` directory with a `package.json` | `%USERPROFILE%\.vscode\extensions\<publisher>.<name>-<version>` | Copied, then `workbench.colorTheme` is set to the manifest's `vs-dark` theme |
+| `*terminal*.json` scheme arrays | Windows Terminal `settings.json` | Merged into `schemes`, then `profiles.defaults.colorScheme` is set to the first scheme whose name contains `Dark` |
+| `default.png`, `default_lock.png` | `%USERPROFILE%\.config` | Symlinked and applied as desktop and lock screen wallpaper |
+
+The submodule currently ships `navy-gold/`: `navy-gold.vim`, `navy-gold-light.vim`, the `vscode-navy-gold` extension, `windows-terminal-navy-gold.json`, and the two wallpapers. Nested submodules (KDE and icon themes) are left uninitialised because only the Windows assets are deployed. An empty or missing submodule logs a warning and leaves the machine unchanged; vim only uses the scheme once `.vimrc` selects it (`colorscheme navy-gold`), which comes from the [dotfiles](https://github.com/almostlight/dotfiles) repository.
+
+Theme updates arrive with a new submodule commit. To pull them into an existing machine:
+
+```powershell
+git -C "$env:USERPROFILE\.almostlight-windows-setup" submodule update --remote themes
+.\windows_setup.ps1
+```
 
 ##  Security Considerations
 
