@@ -1,5 +1,3 @@
-# windows_11
-
 Configuration and setup scripts for a Windows 11 guest with GPU passthrough and
 Looking Glass, plus the Windows desktop environment used inside it (komorebi,
 whkd, AutoHotkey).
